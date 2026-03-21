@@ -5,7 +5,7 @@ SECTIONS
 {
     . = BASE_ADDRESS;
     .text : {
-        *(.text._start)
+        *(.text.entry)
         *(.text .text.*)
     }
 
