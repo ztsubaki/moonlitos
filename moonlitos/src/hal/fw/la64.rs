@@ -1,4 +1,4 @@
-pub fn console_putchar(ch: usize) {
+pub fn console_putchar(ch: u8) {
     let uart0_base = 0x1fe001e0 as *mut u8;
     let uart0_thr = unsafe { uart0_base.add(0) };
     let uart0_lsr = unsafe { uart0_base.add(5) };
@@ -9,7 +9,6 @@ pub fn console_putchar(ch: usize) {
         uart0_thr.write_volatile(ch as u8);
     }
 }
-
 
 pub fn shutdown() -> ! {
     let shutdown_reg = 0x100e001c as *mut u8;

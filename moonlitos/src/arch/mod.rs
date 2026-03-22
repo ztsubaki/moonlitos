@@ -11,3 +11,7 @@ pub mod la64;
 #[cfg(target_arch = "loongarch64")]
 #[allow(unused)]
 pub use la64 as arch;
+
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".bss.kstack")]
+static mut BOOT_STACK: [u8; 1024 * 1024] = [0; 1024 * 1024];

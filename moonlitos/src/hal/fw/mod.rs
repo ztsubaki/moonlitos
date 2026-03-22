@@ -15,5 +15,3 @@ pub use la64::console_putchar;
 
 #[cfg(target_arch = "loongarch64")]
 pub use la64::shutdown;
-
-

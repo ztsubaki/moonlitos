@@ -4,23 +4,30 @@ BASE_ADDRESS = 0x200000;
 SECTIONS
 {
     . = BASE_ADDRESS;
+
+    stext = .;
     .text : {
         *(.text.entry)
         *(.text .text.*)
     }
+    etext = .;
 
+    srodata = .;
     .rodata : {
         *(.rodata .rodata.*)
     }
+    erodata = .;
 
+    sdata = .;
     .data : {
         *(.data .data.*)
     }
+    edata = .;
 
     sbss = .;
     .bss : {
         sstack = .;
-        *(.bss.kstack)
+        KEEP(*(.bss.kstack))
         estack = .;
         *(.bss .bss.*)
     }
