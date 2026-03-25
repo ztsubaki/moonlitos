@@ -26,10 +26,13 @@ SECTIONS
 
     sbss = .;
     .bss : {
+        . = ALIGN(4K);
+        sheap = .;
+        KEEP(*(.bss.heap))
         sstack = .;
-        KEEP(*(.bss.kstack))
-        estack = .;
-        *(.bss .bss.*)
+        KEEP(*(.bss.stack))
+        estack = .;    
+         *(.bss .bss.*)
     }
     ebss = .;
 }

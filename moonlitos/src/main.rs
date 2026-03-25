@@ -8,6 +8,9 @@ mod utils;
 use arch::arch::ARCH_NAME;
 use hal::shutdown;
 use log::{error, info, trace};
+use utils::allocator::KernelAllocator;
+extern crate alloc;
+use alloc::vec::Vec;
 
 unsafe extern "C" {
     fn stext();
@@ -23,7 +26,7 @@ unsafe extern "C" {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn os_main() -> ! {
+pub extern "C" fn os_main(_a0: usize, a1: usize) -> ! {
     utils::log::init_logger();
     info!("MoonlitOS is starting at {}", ARCH_NAME);
     trace!("Memory layout:");
@@ -66,6 +69,21 @@ pub extern "C" fn os_main() -> ! {
         ebss as *const () as usize,
         ebss as *const () as usize - sbss as *const () as usize
     );
+    KernelAllocator::init();
+    hal::hw_init(a1);
+    let mut vec = Vec::new();
+    for i in 0..10 {
+        vec.push(i);
+    }
+    info!("Test vector: {:?}", vec);
+    info!("Vector address: {:p}", vec.as_ptr());
+    drop(vec);
+    let mut vec2 = Vec::with_capacity(10);
+    for i in 0..10 {
+        vec2.push(i * i);
+    }
+    info!("Test vector with capacity: {:?}", vec2);
+    info!("Vector with capacity address: {:p}", vec2.as_ptr());
     shutdown();
 }
 
