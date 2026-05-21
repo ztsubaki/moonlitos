@@ -3,14 +3,20 @@
 
 mod arch;
 mod hal;
+mod mm;
 mod utils;
 
 use arch::arch::ARCH_NAME;
-use hal::shutdown;
+use hal::{shutdown};
 use log::{error, info, trace};
 use utils::allocator::KernelAllocator;
 extern crate alloc;
 use alloc::vec::Vec;
+
+pub struct KernelData{
+    memory_regions: usize,
+    memory_regions_len: usize,
+}
 
 unsafe extern "C" {
     fn stext();
@@ -23,6 +29,7 @@ unsafe extern "C" {
     fn erodata();
     fn sstack();
     fn estack();
+    fn DATA_START();
 }
 
 #[unsafe(no_mangle)]
@@ -69,9 +76,11 @@ pub extern "C" fn os_main(_a0: usize, a1: usize) -> ! {
         ebss as *const () as usize,
         ebss as *const () as usize - sbss as *const () as usize
     );
-    KernelAllocator::init();
+//    KernelAllocator::init();
     hal::hw_init(a1);
-    let mut vec = Vec::new();
+    hal::FDT.get().print();
+//    mm::init();
+/*    let mut vec = Vec::new();
     for i in 0..10 {
         vec.push(i);
     }
@@ -83,7 +92,8 @@ pub extern "C" fn os_main(_a0: usize, a1: usize) -> ! {
         vec2.push(i * i);
     }
     info!("Test vector with capacity: {:?}", vec2);
-    info!("Vector with capacity address: {:p}", vec2.as_ptr());
+    info!("Vector with capacity address: {:p}", vec2.as_ptr());*/
+    info!("Initialization complete, shutting down.");
     shutdown();
 }
 

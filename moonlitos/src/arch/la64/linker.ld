@@ -32,7 +32,9 @@ SECTIONS
         sstack = .;
         KEEP(*(.bss.stack))
         estack = .;    
-         *(.bss .bss.*)
+        *(.bss .bss.*)
     }
     ebss = .;
+    . = ALIGN(4K);
+    DATA_START = .;
 }

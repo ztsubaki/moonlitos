@@ -35,4 +35,6 @@ SECTIONS
         *(.bss .bss.*)
     }
     ebss = .;
+    . = ALIGN(4K);
+    DATA_START = .;
 }

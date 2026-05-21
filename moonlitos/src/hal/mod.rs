@@ -3,6 +3,13 @@ mod fw;
 
 use log::{info, warn};
 
+pub use dev::FDT;
+
+pub struct MemoryRegion {
+    pub start: usize,
+    pub size: usize,
+}
+
 pub use fw::console_putchar;
 pub fn shutdown() -> ! {
     warn!("The system will be shuting down");
