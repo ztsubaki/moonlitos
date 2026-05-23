@@ -1,25 +1,29 @@
+mod bump;
 mod page;
 mod slab;
-mod bump;
 
 pub use page::init;
 
-pub struct Address{
+pub struct Address {
     addr: usize,
 }
-pub struct PageNumber{
+pub struct PageNumber {
     page: usize,
 }
 
 impl From<Address> for PageNumber {
     fn from(addr: Address) -> Self {
-        PageNumber { page: addr.addr >> 12 } 
+        PageNumber {
+            page: addr.addr >> 12,
+        }
     }
 }
 
 impl From<PageNumber> for Address {
     fn from(page: PageNumber) -> Self {
-        Address { addr: page.page << 12 }
+        Address {
+            addr: page.page << 12,
+        }
     }
 }
 

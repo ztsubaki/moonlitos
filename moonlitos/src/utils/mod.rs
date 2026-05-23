@@ -13,13 +13,20 @@ impl<T> KernelGlobal<T> {
     }
 
     pub unsafe fn init(&self, value: T) {
-        unsafe{assert!((*self.0.get()).is_none(), "Global data already initialized!");
-        *self.0.get() = Some(value)};
+        unsafe {
+            assert!(
+                (*self.0.get()).is_none(),
+                "Global data already initialized!"
+            );
+            *self.0.get() = Some(value)
+        };
     }
 
     pub fn get(&self) -> &T {
         unsafe {
-            (*self.0.get()).as_ref().expect("Global data not initialized!")
+            (*self.0.get())
+                .as_ref()
+                .expect("Global data not initialized!")
         }
     }
 }

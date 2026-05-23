@@ -1,6 +1,6 @@
+use core::marker::PhantomData;
 use core::mem::{align_of, size_of};
 use core::slice;
-use core::marker::PhantomData;
 
 pub struct BumpArena<'a> {
     current: *mut u8,
@@ -36,11 +36,11 @@ impl<'a> BumpArena<'a> {
 
         unsafe {
             let slice_ptr = aligned_addr as *mut T;
-            
+
             for i in 0..len {
                 slice_ptr.add(i).write(init_fn(i));
             }
-            
+
             Some(slice::from_raw_parts_mut(slice_ptr, len))
         }
     }
@@ -69,4 +69,3 @@ impl<'a> BumpArena<'a> {
         }
     }
 }
-

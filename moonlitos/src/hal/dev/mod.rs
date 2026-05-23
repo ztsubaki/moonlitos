@@ -1,8 +1,16 @@
-use log::{warn,info, trace};
 use crate::utils::KernelGlobal;
 use core::ffi::{CStr, c_char};
+use log::{info, trace, warn};
 
 pub static FDT: KernelGlobal<Fdt> = KernelGlobal::new();
+
+// FDT token constants per Devicetree Specification
+const FDT_MAGIC: u32 = 0xd00dfeed;
+const FDT_BEGIN_NODE: u32 = 0x00000001;
+const FDT_END_NODE: u32 = 0x00000002;
+const FDT_PROP: u32 = 0x00000003;
+const FDT_NOP: u32 = 0x00000004;
+const FDT_END: u32 = 0x00000009;
 
 pub struct Fdt {
     header: &'static FdtHeader,
@@ -22,16 +30,17 @@ struct FdtHeader {
     size_dt_struct: u32,
 }
 
+/// FDT memory reserve map entry (big-endian u64 pair per spec).
 #[repr(C)]
 struct FdtMemReserveEntry {
-    address: *mut u8,
-    size: u64,
+    address_be: u64,
+    size_be: u64,
 }
 
 #[repr(C)]
 struct FdtNode {
     token: u32,
-    name: [u8; 0]
+    name: [u8; 0],
 }
 
 #[repr(C)]
@@ -39,13 +48,18 @@ struct FdtProperty {
     token: u32,
     len: u32,
     name_offset: u32,
-    value: [u8; 0]
+    value: [u8; 0],
 }
 
 impl Fdt {
     pub fn new(fdt_addr: usize) -> Self {
         let header = unsafe { &*(fdt_addr as *const FdtHeader) };
-        assert_eq!(header.magic, 0xedfe0dd0, "Invalid FDT magic number: {:#x}", u32::from_be(header.magic));
+        assert_eq!(
+            u32::from_be(header.magic),
+            FDT_MAGIC,
+            "Invalid FDT magic number: {:#x}",
+            u32::from_be(header.magic)
+        );
         trace!(
             "FDT Header: magic={:#x}, total_size={}, off_dt_struct={:#x}, off_dt_strings={:#x}, off_mem_rsvmap={:#x}, version={}, last_comp_version={}, boot_cpuid_phys={:#x}, size_dt_strings={}, size_dt_struct={}",
             u32::from_be(header.magic),
@@ -62,46 +76,56 @@ impl Fdt {
         Self { header }
     }
     pub fn get_mem_reserve_entry(&self) -> Option<&FdtMemReserveEntry> {
-        let mem_rsvmap_addr = (self.header as *const FdtHeader as usize) + u32::from_be(self.header.off_mem_rsvmap) as usize;
+        let mem_rsvmap_addr = (self.header as *const FdtHeader as usize)
+            + u32::from_be(self.header.off_mem_rsvmap) as usize;
         let entry = unsafe { &*(mem_rsvmap_addr as *const FdtMemReserveEntry) };
-        if entry.address.is_null() && entry.size == 0 {
+        if entry.is_terminator() {
             return None;
         }
         Some(entry)
     }
     pub fn get_node(&self) -> Option<&FdtNode> {
-        let mut dt_struct_addr = (self.header as *const FdtHeader as usize) + u32::from_be(self.header.off_dt_struct) as usize;
-        let mut token = u32::from_be(unsafe { (dt_struct_addr as *const u32).read_volatile() }); 
-        while token != 0x00000001 {
-            if token != 0x00000004 {
+        let mut dt_struct_addr = (self.header as *const FdtHeader as usize)
+            + u32::from_be(self.header.off_dt_struct) as usize;
+        let mut token = u32::from_be(unsafe { *(dt_struct_addr as *const u32) });
+        while token != FDT_BEGIN_NODE {
+            if token != FDT_NOP {
                 trace!("Unexpected FDT token at start of structure: {:#x}", token);
                 return None;
             }
             dt_struct_addr += 4;
-            token = u32::from_be(unsafe { (dt_struct_addr as *const u32).read_volatile() });
+            token = u32::from_be(unsafe { *(dt_struct_addr as *const u32) });
         }
-        if dt_struct_addr >= (self.header as *const FdtHeader as usize) + u32::from_be(self.header.total_size) as usize {
+        if dt_struct_addr
+            >= (self.header as *const FdtHeader as usize)
+                + u32::from_be(self.header.total_size) as usize
+        {
             return None;
         }
-        Some(unsafe {&*(dt_struct_addr as *const FdtNode) })
+        Some(unsafe { &*(dt_struct_addr as *const FdtNode) })
     }
     pub fn get_string(&self, offset: usize) -> Option<&CStr> {
         if offset >= u32::from_be(self.header.size_dt_strings) as usize {
             return None;
         }
-        let dt_strings_addr = (self.header as *const FdtHeader as usize) + u32::from_be(self.header.off_dt_strings) as usize + offset;
+        let dt_strings_addr = (self.header as *const FdtHeader as usize)
+            + u32::from_be(self.header.off_dt_strings) as usize
+            + offset;
         Some(unsafe { CStr::from_ptr(dt_strings_addr as *const u8 as *const c_char) })
     }
     pub fn print(&self) {
         if let Some(mem_reserve) = self.get_mem_reserve_entry() {
             let mut entry = mem_reserve;
             loop {
-                trace!("FDT Mem Reserve: address={:#x}, size={:#x}", entry.address as usize, entry.size);
+                trace!(
+                    "FDT Mem Reserve: address={:#x}, size={:#x}",
+                    entry.address(),
+                    entry.size()
+                );
                 if let Some(next_entry) = entry.next() {
                     entry = next_entry;
                 } else {
                     break;
-
                 }
             }
         } else {
@@ -116,10 +140,20 @@ impl Fdt {
 }
 
 impl FdtMemReserveEntry {
+    pub fn address(&self) -> u64 {
+        u64::from_be(self.address_be)
+    }
+    pub fn size(&self) -> u64 {
+        u64::from_be(self.size_be)
+    }
+    pub fn is_terminator(&self) -> bool {
+        self.address_be == 0 && self.size_be == 0
+    }
     pub fn next(&self) -> Option<&FdtMemReserveEntry> {
-        let next_entry_addr = (self as *const FdtMemReserveEntry as usize) + core::mem::size_of::<FdtMemReserveEntry>();
+        let next_entry_addr = (self as *const FdtMemReserveEntry as usize)
+            + core::mem::size_of::<FdtMemReserveEntry>();
         let next_entry = unsafe { &*(next_entry_addr as *const FdtMemReserveEntry) };
-        if next_entry.address.is_null() && next_entry.size == 0 {
+        if next_entry.is_terminator() {
             return None;
         }
         Some(next_entry)
@@ -127,18 +161,26 @@ impl FdtMemReserveEntry {
 }
 
 impl FdtNode {
-    pub fn get_name(&self) -> &'static CStr{
-        unsafe {
-            CStr::from_ptr((&self.name) as *const u8 as *const c_char)
-        }
+    pub fn get_name(&self) -> &'static CStr {
+        unsafe { CStr::from_ptr((&self.name) as *const u8 as *const c_char) }
     }
     pub fn print(&self) {
-        trace!("FDT Node: {}", self.get_name().to_str().unwrap_or("<invalid UTF-8>"));
+        trace!(
+            "FDT Node: {}",
+            self.get_name().to_str().unwrap_or("<invalid UTF-8>")
+        );
         let mut property = self.get_property();
         while let Some(prop) = property {
-            trace!("  Property: {} (length={})", prop.get_name().unwrap_or(CStr::from_bytes_with_nul(b"<invalid name>\0").unwrap()).to_str().unwrap_or("<invalid UTF-8>"), u32::from_be(prop.len));
+            trace!(
+                "  Property: {} (length={})",
+                prop.get_name()
+                    .unwrap_or(CStr::from_bytes_with_nul(b"<invalid name>\0").unwrap())
+                    .to_str()
+                    .unwrap_or("<invalid UTF-8>"),
+                u32::from_be(prop.len)
+            );
             property = prop.next();
-        } 
+        }
         if let Some(child) = self.get_child() {
             child.print();
             let mut sibling = child.get_next();
@@ -153,25 +195,29 @@ impl FdtNode {
         offset += self.get_name().count_bytes() + 1; // Skip node name
         offset = (offset + 3) & !3; // Align to 4 bytes
         loop {
-            let token = u32::from_be(unsafe { ((self as *const FdtNode as usize + offset) as *const u32).read_volatile() });
+            let token = u32::from_be(unsafe {
+                *((self as *const FdtNode as usize + offset) as *const u32)
+            });
             match token {
-                0x00000001 => {
+                FDT_BEGIN_NODE => {
                     return None;
                 }
-                0x00000002 => {
-                    // FDT_END_NODE
+                FDT_END_NODE => {
                     return None;
                 }
-                0x00000003 => {
-                    // FDT_PROP
-                    return Some(unsafe { &*((self as *const FdtNode as usize + offset) as *const FdtProperty) });
+                FDT_PROP => {
+                    return Some(unsafe {
+                        &*((self as *const FdtNode as usize + offset) as *const FdtProperty)
+                    });
                 }
-                0x00000004 => {
-                    // FDT_NOP
+                FDT_NOP => {
                     offset += 4;
                 }
                 _ => {
-                    warn!("Unexpected FDT token while parsing node properties: {:#x} at {:#x}", token, offset);
+                    warn!(
+                        "Unexpected FDT token while parsing node properties: {:#x} at {:#x}",
+                        token, offset
+                    );
                     return None;
                 }
             }
@@ -181,22 +227,22 @@ impl FdtNode {
         let base_addr = self.get_property_end(); // Start of child nodes, after properties
         let mut offset = 0;
         loop {
-            let token = u32::from_be(unsafe { ((base_addr + offset) as *const u32).read_volatile() });
+            let token = u32::from_be(unsafe { *((base_addr + offset) as *const u32) });
             match token {
-                0x00000001 => {
-                    // FDT_BEGIN_NODE
+                FDT_BEGIN_NODE => {
                     return Some(unsafe { &*((base_addr + offset) as *const FdtNode) });
                 }
-                0x00000002 => {
-                    // FDT_END_NODE
+                FDT_END_NODE => {
                     return None;
                 }
-                0x00000004 => {
-                    // FDT_NOP
+                FDT_NOP => {
                     offset += 4;
                 }
                 _ => {
-                    warn!("Unexpected FDT token while searching for child node: {:#x} at {:#x}", token, offset);
+                    warn!(
+                        "Unexpected FDT token while searching for child node: {:#x} at {:#x}",
+                        token, offset
+                    );
                     return None;
                 }
             }
@@ -204,7 +250,8 @@ impl FdtNode {
     }
     pub fn get_property_end(&self) -> usize {
         let mut property = self.get_property();
-        let mut addr = ((self.get_name().as_ptr() as usize) + self.get_name().count_bytes() + 1 + 3) & !3; // Start of properties, aligned to 4 bytes
+        let mut addr =
+            ((self.get_name().as_ptr() as usize) + self.get_name().count_bytes() + 1 + 3) & !3; // Start of properties, aligned to 4 bytes
         while let Some(prop) = property {
             addr = ((prop.value.as_ptr() as usize) + (u32::from_be(prop.len) as usize) + 3) & !3;
             property = prop.next();
@@ -223,15 +270,16 @@ impl FdtNode {
             }
         }
         loop {
-            let token = u32::from_be(unsafe { (addr as *const u32).read_volatile() });
-            if token == 0x00000002 {
-                // FDT_END_NODE
+            let token = u32::from_be(unsafe { *(addr as *const u32) });
+            if token == FDT_END_NODE {
                 return addr + 4;
-            } else if token == 0x00000004 {
-                // FDT_NOP
+            } else if token == FDT_NOP {
                 addr += 4;
             } else {
-                warn!("Unexpected FDT token while searching for end of node: {:#x} at {:#x}", token, addr);
+                warn!(
+                    "Unexpected FDT token while searching for end of node: {:#x} at {:#x}",
+                    token, addr
+                );
                 return addr + 4;
             }
         }
@@ -240,22 +288,23 @@ impl FdtNode {
         let base_addr = self.get_end();
         let mut offset = 0;
         loop {
-            let token = u32::from_be(unsafe { ((base_addr + offset) as *const u32).read_volatile() });
+            let token = u32::from_be(unsafe { *((base_addr + offset) as *const u32) });
             match token {
-                0x00000001 => {
-                    // FDT_BEGIN_NODE
+                FDT_BEGIN_NODE => {
                     return Some(unsafe { &*((base_addr + offset) as *const FdtNode) });
                 }
-                0x00000002 => {
-                    // FDT_END_NODE
+                FDT_END_NODE => {
                     return None;
                 }
-                0x00000004 => {
-                    // FDT_NOP
+                FDT_NOP => {
                     offset += 4;
                 }
                 _ => {
-                    warn!("Unexpected FDT token while searching for sibling node: {:#x} at {:#x}", token, base_addr + offset);
+                    warn!(
+                        "Unexpected FDT token while searching for sibling node: {:#x} at {:#x}",
+                        token,
+                        base_addr + offset
+                    );
                     return None;
                 }
             }
@@ -274,18 +323,26 @@ impl FdtProperty {
         }
     }
     pub fn next(&self) -> Option<&FdtProperty> {
-        let next_prop_addr = (self.value .as_ptr() as usize) + ((u32::from_be(self.len) as usize + 3) & !3);
-        let token = u32::from_be(unsafe { (next_prop_addr as *const u32).read_volatile() });
-        if token != 0x00000003 {
-            return None;
+        let mut next_prop_addr =
+            (self.value.as_ptr() as usize) + ((u32::from_be(self.len) as usize + 3) & !3);
+        loop {
+            let token = u32::from_be(unsafe { *(next_prop_addr as *const u32) });
+            match token {
+                FDT_PROP => {
+                    return Some(unsafe { &*(next_prop_addr as *const FdtProperty) });
+                }
+                FDT_NOP => {
+                    next_prop_addr += 4;
+                }
+                _ => {
+                    return None;
+                }
+            }
         }
-        Some(unsafe { &*(next_prop_addr as *const FdtProperty) })
     }
 }
 
-
 pub fn fdt_init(fdt_addr: usize) {
-    unsafe{FDT.init(Fdt::new(fdt_addr))};
+    unsafe { FDT.init(Fdt::new(fdt_addr)) };
     return;
 }
-
