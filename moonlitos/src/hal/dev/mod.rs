@@ -10,6 +10,7 @@ const FDT_BEGIN_NODE: u32 = 0x00000001;
 const FDT_END_NODE: u32 = 0x00000002;
 const FDT_PROP: u32 = 0x00000003;
 const FDT_NOP: u32 = 0x00000004;
+#[allow(unused)]
 const FDT_END: u32 = 0x00000009;
 
 pub struct Fdt {
@@ -17,7 +18,7 @@ pub struct Fdt {
 }
 
 #[repr(C)]
-struct FdtHeader {
+pub struct FdtHeader {
     magic: u32,
     total_size: u32,
     off_dt_struct: u32,
@@ -32,19 +33,19 @@ struct FdtHeader {
 
 /// FDT memory reserve map entry (big-endian u64 pair per spec).
 #[repr(C)]
-struct FdtMemReserveEntry {
+pub struct FdtMemReserveEntry {
     address_be: u64,
     size_be: u64,
 }
 
 #[repr(C)]
-struct FdtNode {
+pub struct FdtNode {
     token: u32,
     name: [u8; 0],
 }
 
 #[repr(C)]
-struct FdtProperty {
+pub struct FdtProperty {
     token: u32,
     len: u32,
     name_offset: u32,

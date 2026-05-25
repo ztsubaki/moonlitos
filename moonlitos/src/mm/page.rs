@@ -1,5 +1,7 @@
 use super::{Address, PageNumber};
+use log::info;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PageType {
     KernelPage,
     UserPage,
@@ -8,7 +10,6 @@ enum PageType {
     PageInfo,
     Reserved,
     Unused,
-    EndOfMemory,
 }
 
 struct PageAllocator {
@@ -17,7 +18,7 @@ struct PageAllocator {
     used_pages: usize,
 }
 
-struct Pinfo {
+pub struct Pinfo {
     page_type: PageType,
     slab_size: usize,
     mmap_size: usize,
@@ -31,64 +32,39 @@ struct Page {
 
 unsafe extern "C" {
     fn BASE_ADDRESS();
+    fn DATA_START();
 }
 
-fn page(address: usize) -> usize {
-    address >> 12
-}
-
-pub fn init(info_addr: Address) {
-    /*    let page_info_addr = usize::from(info_addr) as *const () as usize;
-        let mut offset = 0;
-        let page_info_size = size_of::<Pinfo>();
-        for i in unsafe { page(MEMORY_BASE) }..page(BASE_ADDRESS as *const () as usize) as usize {
-            let pinfo_addr = page_info_addr + offset;
-            let pinfo = unsafe { &mut *(pinfo_addr as *mut Pinfo) };
-            pinfo.page_type = PageType::Reserved;
-            pinfo.slab_size = 0;
-            pinfo.mmap_size = 0;
-            pinfo.page = (i<<12) as *mut Page;
-            pinfo.alloced = true;
-            pinfo.next_free = core::ptr::null_mut();
-            offset += page_info_size;
+pub fn init() {
+    let base_address = BASE_ADDRESS as *const () as usize;
+    let data_start = DATA_START as *const () as usize;
+    for mem_area in *super::MEMAREA.get() {
+        let start_page = PageNumber::from(mem_area.start);
+        let _end_page =
+            PageNumber::from(Address::from(mem_area.start) + Address::from(mem_area.size));
+        let mut current_page = start_page;
+        let mut pinfos = mem_area.page_info.borrow_mut();
+        for page in pinfos.iter_mut() {
+            if Address::from(current_page) < Address::from(base_address) {
+                page.page_type = PageType::Reserved;
+                page.alloced = true;
+                page.next_free = core::ptr::null_mut();
+            } else if Address::from(current_page) < Address::from(data_start + 4096) {
+                page.page_type = PageType::KernelPage;
+                page.alloced = true;
+                page.next_free = core::ptr::null_mut();
+            } else {
+                page.page_type = PageType::Unused;
+                page.alloced = false;
+                page.next_free = unsafe { (page as *mut Pinfo).add(1) };
+            }
+            page.page = usize::from(Address::from(current_page)) as *mut Page;
+            page.slab_size = 0;
+            page.mmap_size = 0;
+            current_page.page += 1;
         }
-        for i in page(BASE_ADDRESS as *const () as usize)..page(page_info_addr) as usize {
-            let pinfo_addr = page_info_addr + offset;
-            let pinfo = unsafe { &mut *(pinfo_addr as *mut Pinfo) };
-            pinfo.page_type = PageType::KernelPage;
-            pinfo.slab_size = 0;
-            pinfo.mmap_size = 0;
-            pinfo.page = (i<<12) as *mut Page;
-            pinfo.alloced = true;
-            pinfo.next_free = core::ptr::null_mut();
-            offset += page_info_size;
-        }
-        for i in page(page_info_addr) as usize..unsafe{page(MEMORY_BASE + MEMORY_SIZE)} as usize {
-            let pinfo_addr = page_info_addr + offset;
-            let pinfo = unsafe { &mut *(pinfo_addr as *mut Pinfo) };
-            pinfo.page_type = PageType::Unused;
-            pinfo.slab_size = 0;
-            pinfo.mmap_size = 0;
-            pinfo.page = (i<<12) as *mut Page;
-            pinfo.alloced = false;
-            offset += page_info_size;
-            pinfo.next_free = (page_info_addr + offset) as * mut Pinfo;
-        }
-        let end_of_memory_addr = page_info_addr + offset;
-        let pinfo = unsafe { &mut *(end_of_memory_addr as *mut Pinfo) };
-        pinfo.page_type = PageType::EndOfMemory;
-        pinfo.slab_size = 0;
-        pinfo.mmap_size = 0;
-        pinfo.page = core::ptr::null_mut();
-        pinfo.alloced = false;
-        pinfo.next_free = core::ptr::null_mut();
-        for i in page(page_info_addr) as usize..page(page_info_addr + offset) as usize {
-            let pinfo_addr = page_info_addr + (i - unsafe{page(MEMORY_BASE)} as usize) * page_info_size;
-            let pinfo = unsafe { &mut *(pinfo_addr as *mut Pinfo) };
-            pinfo.page_type = PageType::PageInfo;
-            pinfo.alloced = true;
-        }
-    */
+        pinfos.last_mut().unwrap().next_free = core::ptr::null_mut();
+    }
 }
 
 impl PageAllocator {

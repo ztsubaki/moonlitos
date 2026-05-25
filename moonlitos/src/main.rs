@@ -78,8 +78,7 @@ pub extern "C" fn os_main(_a0: usize, a1: usize) -> ! {
     );
     //    KernelAllocator::init();
     hal::hw_init(a1);
-    hal::FDT.get().print();
-    //    mm::init();
+    mm::init();
     /*    let mut vec = Vec::new();
     for i in 0..10 {
         vec.push(i);

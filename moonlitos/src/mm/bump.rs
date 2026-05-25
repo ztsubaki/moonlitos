@@ -68,4 +68,8 @@ impl<'a> BumpArena<'a> {
             Some(&mut *ptr)
         }
     }
+
+    pub fn get_end(&self) -> usize {
+        self.current as usize
+    }
 }
