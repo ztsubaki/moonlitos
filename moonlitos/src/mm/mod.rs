@@ -2,17 +2,19 @@ mod bump;
 mod page;
 mod slab;
 
-use core::cell::RefCell;
 use core::{
     ops::{Add, Sub},
     slice,
 };
 
 use crate::hal;
+use crate::mm::bump::BumpArena;
+use crate::mm::page::PageAllocator;
 use crate::utils::KernelGlobal;
 use log::info;
 
-pub static MEMAREA: KernelGlobal<&[MemArea]> = KernelGlobal::new();
+pub static MEMAREA: KernelGlobal<&'static [MemArea]> = KernelGlobal::new();
+pub static PAGE_MGR: KernelGlobal<page::PageManager<'static>> = KernelGlobal::new();
 
 unsafe extern "C" {
     fn DATA_START();
@@ -21,7 +23,6 @@ unsafe extern "C" {
 pub struct MemArea {
     start: Address,
     size: Address,
-    page_info: RefCell<&'static mut [page::Pinfo]>,
 }
 
 unsafe impl Sync for MemArea {}
@@ -116,7 +117,7 @@ impl Add<PageNumber> for usize {
 }
 
 pub fn init() {
-    let mut init_bump_arena =
+    let mut init_bump_arena: BumpArena<'static> =
         unsafe { bump::BumpArena::new(DATA_START as *const () as usize, 4096) };
     let data_start = DATA_START as *const () as usize;
     let mut fdt_node = hal::FDT
@@ -151,14 +152,7 @@ pub fn init() {
             if is_memory_type {
                 let start = usize::from_be_bytes(values[0..8].try_into().unwrap());
                 let size = usize::from_be_bytes(values[8..16].try_into().unwrap());
-                let mut page_info_start = start;
-                if data_start >= start && data_start < start + size {
-                    page_info_start = data_start + 4096;
-                }
 
-                let page_info = unsafe {
-                    slice::from_raw_parts_mut(page_info_start as *mut page::Pinfo, size >> 12)
-                };
                 info!(
                     "Memory region: start=0x{:016x}, end=0x{:016x}, total={}MiB",
                     start,
@@ -169,7 +163,6 @@ pub fn init() {
                     .alloc(|| MemArea {
                         start: start.into(),
                         size: size.into(),
-                        page_info: RefCell::new(page_info),
                     })
                     .expect("Failed to allocate memory for MemArea");
                 mem_area_count += 1;
@@ -183,10 +176,17 @@ pub fn init() {
     if mem_area_count == 0 {
         panic!("No memory regions found in FDT!");
     }
-    let mem_areas: &[MemArea] =
-        unsafe { slice::from_raw_parts(data_start as *const MemArea, mem_area_count) };
     unsafe {
-        MEMAREA.init(mem_areas);
+        MEMAREA.init(slice::from_raw_parts(
+            data_start as *const MemArea,
+            mem_area_count,
+        ));
     }
-    page::init();
+    let page_allocators = init_bump_arena
+        .alloc_slice::<PageAllocator<'static>, _>(mem_area_count, |i| {
+            page::PageAllocator::new(&MEMAREA.get()[i])
+        })
+        .expect("Not enough memory to allocate page allocators");
+    unsafe { PAGE_MGR.init(page::PageManager::new(page_allocators)) };
+    PAGE_MGR.get().print();
 }

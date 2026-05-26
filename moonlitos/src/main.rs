@@ -79,6 +79,46 @@ pub extern "C" fn os_main(_a0: usize, a1: usize) -> ! {
     //    KernelAllocator::init();
     hal::hw_init(a1);
     mm::init();
+    info!(
+        "Page alloc: {:#08x}",
+        usize::from(mm::PAGE_MGR.get().alloc_page().unwrap())
+    );
+    info!(
+        "Page alloc: {:#08x}",
+        usize::from(mm::PAGE_MGR.get().alloc_page().unwrap())
+    );
+    info!(
+        "Page alloc: {:#08x}",
+        usize::from(mm::PAGE_MGR.get().alloc_page().unwrap())
+    );
+    info!(
+        "Page alloc: {:#08x}",
+        usize::from(mm::PAGE_MGR.get().alloc_page().unwrap())
+    );
+    info!(
+        "Page alloc: {:#08x}",
+        usize::from(mm::PAGE_MGR.get().alloc_page().unwrap())
+    );
+    info!(
+        "Page alloc: {:#08x}",
+        usize::from(mm::PAGE_MGR.get().alloc_page().unwrap())
+    );
+    let page = mm::PAGE_MGR.get().alloc_page().unwrap();
+    info!("Page alloc: {:#08x}", usize::from(page));
+    mm::PAGE_MGR.get().free_page(page);
+    info!("Page freed: {:#08x}", usize::from(page));
+    info!(
+        "Page alloc: {:#08x}",
+        usize::from(mm::PAGE_MGR.get().alloc_page().unwrap())
+    );
+    info!(
+        "Page alloc: {:#08x}",
+        usize::from(mm::PAGE_MGR.get().alloc_page().unwrap())
+    );
+    info!(
+        "Page alloc: {:#08x}",
+        usize::from(mm::PAGE_MGR.get().alloc_page().unwrap())
+    );
     /*    let mut vec = Vec::new();
     for i in 0..10 {
         vec.push(i);
