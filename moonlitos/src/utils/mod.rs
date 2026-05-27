@@ -28,12 +28,4 @@ impl<T> KernelGlobal<T> {
                 .expect("Global data not initialized!")
         }
     }
-
-    pub fn get_static(&'static self) -> &'static T {
-        unsafe {
-            (*self.0.get())
-                .as_ref()
-                .expect("Global data not initialized!")
-        }
-    }
 }

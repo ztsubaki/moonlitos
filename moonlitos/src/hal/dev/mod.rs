@@ -1,6 +1,6 @@
 use crate::utils::KernelGlobal;
 use core::ffi::{CStr, c_char};
-use log::{info, trace, warn};
+use log::{trace, warn};
 
 pub static FDT: KernelGlobal<Fdt> = KernelGlobal::new();
 
@@ -114,6 +114,7 @@ impl Fdt {
             + offset;
         Some(unsafe { CStr::from_ptr(dt_strings_addr as *const u8 as *const c_char) })
     }
+    #[allow(unused)]
     pub fn print(&self) {
         if let Some(mem_reserve) = self.get_mem_reserve_entry() {
             let mut entry = mem_reserve;
@@ -165,6 +166,7 @@ impl FdtNode {
     pub fn get_name(&self) -> &'static CStr {
         unsafe { CStr::from_ptr((&self.name) as *const u8 as *const c_char) }
     }
+    #[allow(unused)]
     pub fn print(&self) {
         trace!(
             "FDT Node: {}",
