@@ -9,14 +9,8 @@ mod utils;
 use arch::arch::ARCH_NAME;
 use hal::shutdown;
 use log::{error, info, trace};
-use utils::allocator::KernelAllocator;
 extern crate alloc;
 use alloc::vec::Vec;
-
-pub struct KernelData {
-    memory_regions: usize,
-    memory_regions_len: usize,
-}
 
 unsafe extern "C" {
     fn stext();
@@ -29,7 +23,6 @@ unsafe extern "C" {
     fn erodata();
     fn sstack();
     fn estack();
-    fn DATA_START();
 }
 
 #[unsafe(no_mangle)]
@@ -119,7 +112,7 @@ pub extern "C" fn os_main(_a0: usize, a1: usize) -> ! {
         "Page alloc: {:#08x}",
         usize::from(mm::PAGE_MGR.get().alloc_page().unwrap())
     );
-    /*    let mut vec = Vec::new();
+    let mut vec = Vec::new();
     for i in 0..10 {
         vec.push(i);
     }
@@ -131,7 +124,14 @@ pub extern "C" fn os_main(_a0: usize, a1: usize) -> ! {
         vec2.push(i * i);
     }
     info!("Test vector with capacity: {:?}", vec2);
-    info!("Vector with capacity address: {:p}", vec2.as_ptr());*/
+    info!("Vector with capacity address: {:p}", vec2.as_ptr());
+    let mut vec3 = Vec::new();
+    for i in 0..100 {
+        vec3.push(i * i * i);
+    }
+    info!("Test vector with more elements: {:?}", vec3);
+    info!("Vector with more elements address: {:p}", vec3.as_ptr());
+    info!("Test vector after vec3: {:?}", vec2);
     info!("Initialization complete, shutting down.");
     shutdown();
 }

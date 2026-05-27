@@ -1,3 +1,4 @@
+mod allocator;
 mod bump;
 mod page;
 mod slab;
@@ -189,4 +190,5 @@ pub fn init() {
         .expect("Not enough memory to allocate page allocators");
     unsafe { PAGE_MGR.init(page::PageManager::new(page_allocators)) };
     PAGE_MGR.get().print();
+    allocator::KERNEL_ALLOCATOR.init();
 }

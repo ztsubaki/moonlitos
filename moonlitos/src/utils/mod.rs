@@ -1,4 +1,3 @@
-pub mod allocator;
 pub mod log;
 
 use core::cell::UnsafeCell;

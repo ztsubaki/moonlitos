@@ -110,6 +110,10 @@ impl<'a> PageAllocator<'a> {
         assert!(total_pages == (end_page.page - start_page.page) as usize);
         assert!(first_free < total_pages);
         assert!(page_info[first_free].alloced == false);
+        info!(
+            "Last page: {:#x}",
+            page_info.last().unwrap() as *const Pinfo as usize
+        );
         Self {
             mem_area,
             first_free,
@@ -159,6 +163,7 @@ impl<'a> PageAllocator<'a> {
         let pinfo = &mut self.page_info[self.first_free];
         self.first_free = pinfo.next_free;
         pinfo.alloced = true;
+        pinfo.page_type = PageType::KernelPage;
         self.used_pages += 1;
         Some(PageNumber::from(pinfo.page as usize))
     }
@@ -168,6 +173,7 @@ impl<'a> PageAllocator<'a> {
         let pinfo = &mut self.page_info[idx];
         pinfo.alloced = false;
         pinfo.next_free = self.first_free;
+        pinfo.page_type = PageType::Unused;
         self.first_free = idx;
         self.used_pages -= 1;
         return Some(());
