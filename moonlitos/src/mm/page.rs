@@ -1,225 +1,282 @@
-use core::{cell::RefCell, cmp::min};
+use spin::Mutex;
 
-use super::{Address, PageNumber};
-use log::info;
+use super::{PAGE_SIZE, PageNumber, bitmap::FrameBitmap};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-enum PageType {
-    KernelPage,
-    UserPage,
-    SlabPage,
-    PageTable,
-    PageInfo,
-    Reserved,
-    Unused,
+/// Linux's usual 4 KiB-page configuration: orders 0..=10 (up to 4 MiB).
+pub const MAX_ORDER: usize = 10;
+
+#[repr(C)]
+struct FreeNode {
+    next: usize,
 }
 
-pub struct PageManager<'a> {
-    allocators: RefCell<&'a mut [PageAllocator<'a>]>,
+/// List heads and the bitmap descriptor live in kernel static storage.
+pub struct PageManager {
+    state: Mutex<Buddy>,
 }
 
-unsafe impl Sync for PageManager<'_> {}
-
-pub struct PageAllocator<'a> {
-    mem_area: &'a super::MemArea,
-    first_free: usize,
-    total_pages: usize,
-    used_pages: usize,
-    page_info: &'a mut [Pinfo],
+struct Buddy {
+    heads: [usize; MAX_ORDER + 1],
+    free_pages: usize,
+    bitmap: Option<FrameBitmap>,
 }
 
-pub struct Pinfo {
-    page_type: PageType,
-    slab_size: usize,
-    mmap_size: usize,
-    page: *mut Page,
-    alloced: bool,
-    next_free: usize,
-}
-
-unsafe impl Sync for Pinfo {}
-unsafe impl Send for Pinfo {}
-
-pub struct Page {
-    _data: [u8; 4096],
-}
-
-unsafe extern "C" {
-    fn BASE_ADDRESS();
-    fn DATA_START();
-}
-
-impl<'a> PageAllocator<'a> {
-    pub fn new(mem_area: &'a super::MemArea) -> Self {
-        let data_start = DATA_START as *const () as usize;
-        let base_address = BASE_ADDRESS as *const () as usize;
-        let start_page = PageNumber::from(mem_area.start);
-        let end_page =
-            PageNumber::from(Address::from(mem_area.start) + Address::from(mem_area.size));
-        let mut current_page = start_page;
-        let mut page_info_start = mem_area.start;
-        if data_start >= mem_area.start.into()
-            && (DATA_START as *const () as usize) < (mem_area.start + mem_area.size).into()
-        {
-            page_info_start = (data_start + 4096).into();
-        }
-        let page_info = unsafe {
-            core::slice::from_raw_parts_mut(
-                usize::from(page_info_start) as *mut Pinfo,
-                (end_page.page - start_page.page) as usize,
-            )
-        };
-        let mut total_pages = 0;
-        let mut free_pages = 0;
-        let mut used_pages = 0;
-        let page_info_end =
-            page_info.last().unwrap() as *const Pinfo as usize + core::mem::size_of::<Pinfo>();
-        let mut first_free = (end_page.page - start_page.page) as usize;
-        for (index, page) in page_info.iter_mut().enumerate() {
-            if Address::from(current_page) < Address::from(base_address) {
-                page.page_type = PageType::Reserved;
-                page.alloced = true;
-                page.next_free = (end_page.page - start_page.page) as usize;
-                used_pages += 1;
-            } else if Address::from(current_page) < Address::from(data_start + 4096) {
-                page.page_type = PageType::KernelPage;
-                page.alloced = true;
-                page.next_free = (end_page.page - start_page.page) as usize;
-                used_pages += 1;
-            } else if Address::from(current_page) < Address::from(page_info_end) {
-                page.page_type = PageType::PageInfo;
-                page.alloced = true;
-                page.next_free = (end_page.page - start_page.page) as usize;
-                used_pages += 1;
-            } else {
-                first_free = min(index, first_free);
-                page.page_type = PageType::Unused;
-                page.alloced = false;
-                page.next_free = index + 1;
-                free_pages += 1;
-            }
-            page.page = usize::from(Address::from(current_page)) as *mut Page;
-            page.slab_size = 0;
-            page.mmap_size = 0;
-            current_page.page += 1;
-            total_pages += 1;
-        }
-        assert!((*page_info).len() == total_pages);
-        assert!(free_pages + used_pages == total_pages);
-        assert!(total_pages == (end_page.page - start_page.page) as usize);
-        assert!(first_free < total_pages);
-        assert!(page_info[first_free].alloced == false);
-        info!(
-            "Last page: {:#x}",
-            page_info.last().unwrap() as *const Pinfo as usize
-        );
+impl Buddy {
+    const fn new() -> Self {
         Self {
-            mem_area,
-            first_free,
-            total_pages,
-            used_pages,
-            page_info,
+            heads: [0; MAX_ORDER + 1],
+            free_pages: 0,
+            bitmap: None,
         }
     }
-    fn get_page_idx(&self, page: PageNumber) -> Option<usize> {
-        let page_number = page.page;
-        let start_page = PageNumber::from(self.mem_area.start);
-        let end_page = PageNumber::from(
-            Address::from(self.mem_area.start) + Address::from(self.mem_area.size),
-        );
-        if page_number < start_page.page || page_number >= end_page.page {
+
+    fn next(addr: usize) -> usize {
+        unsafe { (*(addr as *const FreeNode)).next }
+    }
+
+    fn set_next(addr: usize, next: usize) {
+        unsafe {
+            (addr as *mut FreeNode).write(FreeNode { next });
+        }
+    }
+
+    // Lists are address ordered; only list members may be interpreted as nodes.
+    fn insert(&mut self, order: usize, addr: usize) {
+        let mut prev = 0;
+        let mut current = self.heads[order];
+        while current != 0 && current < addr {
+            prev = current;
+            current = Self::next(current);
+        }
+        assert_ne!(current, addr, "Block already free");
+        Self::set_next(addr, current);
+        if prev == 0 {
+            self.heads[order] = addr;
+        } else {
+            Self::set_next(prev, addr);
+        }
+    }
+
+    /// Merge disjoint address-ordered lists without losing existing higher-order
+    /// blocks. Promoted blocks must be interleaved, not appended or substituted.
+    fn merge_lists(mut left: usize, mut right: usize) -> usize {
+        let mut head = 0;
+        let mut tail = 0;
+        while left != 0 && right != 0 {
+            assert_ne!(left, right, "Overlapping free lists");
+            let node = if left < right {
+                let node = left;
+                left = Self::next(left);
+                node
+            } else {
+                let node = right;
+                right = Self::next(right);
+                node
+            };
+            if tail == 0 {
+                head = node;
+            } else {
+                Self::set_next(tail, node);
+            }
+            tail = node;
+        }
+        let remaining = if left != 0 { left } else { right };
+        if tail == 0 {
+            remaining
+        } else {
+            Self::set_next(tail, remaining);
+            head
+        }
+    }
+
+    /// Bottom-up coalescing works both at boot and with populated higher orders.
+    fn compact(&mut self) {
+        for order in 0..MAX_ORDER {
+            let size = PAGE_SIZE << order;
+            let mut current = self.heads[order];
+            self.heads[order] = 0;
+            let mut kept_tail = 0;
+            let mut merged_head = 0;
+            let mut merged_tail = 0;
+            while current != 0 {
+                let next = Self::next(current);
+                if current & (size * 2 - 1) == 0 && next == current + size {
+                    let after = Self::next(next);
+                    Self::set_next(current, 0);
+                    if merged_tail == 0 {
+                        merged_head = current;
+                    } else {
+                        Self::set_next(merged_tail, current);
+                    }
+                    merged_tail = current;
+                    current = after;
+                } else {
+                    Self::set_next(current, 0);
+                    if kept_tail == 0 {
+                        self.heads[order] = current;
+                    } else {
+                        Self::set_next(kept_tail, current);
+                    }
+                    kept_tail = current;
+                    current = next;
+                }
+            }
+            self.heads[order + 1] = Self::merge_lists(self.heads[order + 1], merged_head);
+        }
+    }
+
+    fn alloc(&mut self, order: usize) -> Option<PageNumber> {
+        if order > MAX_ORDER {
             return None;
         }
-        Some((page_number - start_page.page) as usize)
-    }
-
-    #[allow(dead_code)]
-    pub fn print(&self) {
-        let start_page = PageNumber::from(self.mem_area.start);
-        let end_page = PageNumber::from(
-            Address::from(self.mem_area.start) + Address::from(self.mem_area.size),
-        );
-        for page_number in start_page.page..end_page.page {
-            let idx = self.get_page_idx(PageNumber { page: page_number }).unwrap();
-            let pinfo = &self.page_info[idx];
-            info!(
-                "Page {:08x}: type={:?}, alloced={}, slab_size={}, mmap_size={}",
-                page_number, pinfo.page_type, pinfo.alloced, pinfo.slab_size, pinfo.mmap_size
+        let found = (order..=MAX_ORDER)
+            .find(|&i| self.heads[i] != 0)
+            .or_else(|| {
+                self.compact();
+                (order..=MAX_ORDER).find(|&i| self.heads[i] != 0)
+            })?;
+        let addr = self.heads[found];
+        let bitmap = self.bitmap.as_mut().expect("Buddy bitmap not initialized");
+        let first = addr / PAGE_SIZE;
+        let end = first.checked_add(1 << order).expect("Block PFN overflow");
+        for pfn in first..end {
+            assert_eq!(
+                bitmap.occupied(pfn),
+                Some(false),
+                "Allocating an occupied page"
             );
         }
-        info!(
-            "Total pages: {}, Used pages: {}, Free pages: {}, First free: {}",
-            self.total_pages,
-            self.used_pages,
-            self.total_pages - self.used_pages,
-            self.first_free
-        );
-    }
-    fn alloc_page(&mut self) -> Option<PageNumber> {
-        if self.first_free >= self.total_pages {
-            return None;
+        bitmap.set_range(first..end, true);
+        self.heads[found] = Self::next(addr);
+        for split in (order..found).rev() {
+            self.insert(split, addr + (PAGE_SIZE << split));
         }
-        let pinfo = &mut self.page_info[self.first_free];
-        self.first_free = pinfo.next_free;
-        pinfo.alloced = true;
-        pinfo.page_type = PageType::KernelPage;
-        self.used_pages += 1;
-        Some(PageNumber::from(pinfo.page as usize))
+        self.free_pages -= 1 << order;
+        Some(PageNumber::from_index(addr / PAGE_SIZE))
     }
 
-    fn free_page(&mut self, page: PageNumber) -> Option<()> {
-        let idx = self.get_page_idx(page)?;
-        let pinfo = &mut self.page_info[idx];
-        pinfo.alloced = false;
-        pinfo.next_free = self.first_free;
-        pinfo.page_type = PageType::Unused;
-        self.first_free = idx;
-        self.used_pages -= 1;
-        return Some(());
+    fn free(&mut self, page: PageNumber, order: usize) {
+        assert!(order <= MAX_ORDER, "Invalid buddy order");
+        let addr = usize::from(page);
+        assert_eq!(addr & ((PAGE_SIZE << order) - 1), 0, "Unaligned block");
+        let bitmap = self.bitmap.as_mut().expect("Buddy bitmap not initialized");
+        let first = page.index();
+        let end = first.checked_add(1 << order).expect("Block PFN overflow");
+        for pfn in first..end {
+            assert_eq!(
+                bitmap.occupied(pfn),
+                Some(true),
+                "Freeing an unoccupied page"
+            );
+        }
+        bitmap.set_range(first..end, false);
+        self.free_pages += 1 << order;
+        self.insert(order, addr);
     }
 }
 
-impl Page {
-    pub fn get_page_number(&self) -> PageNumber {
-        PageNumber {
-            page: (self as *const Page as usize) >> 12,
-        }
-    }
-}
-
-impl<'a> PageManager<'a> {
-    pub fn new(allocators: &'a mut [PageAllocator<'a>]) -> Self {
+impl PageManager {
+    pub const fn new() -> Self {
         Self {
-            allocators: RefCell::new(allocators),
+            state: Mutex::new(Buddy::new()),
         }
+    }
+
+    /// Only pages marked free may be overwritten with buddy list nodes. Boot
+    /// descriptors may still be read if all of their backing pages are reserved.
+    pub(super) unsafe fn initialize(&self, bitmap: FrameBitmap) {
+        let mut state = self.state.lock();
+        assert!(state.bitmap.is_none(), "Buddy already initialized");
+        assert_eq!(state.free_pages, 0);
+        for pfn in bitmap.pfn_range().rev() {
+            if bitmap.occupied(pfn) == Some(false) {
+                let addr = pfn * PAGE_SIZE;
+                assert_ne!(addr, 0, "Physical page zero must stay reserved");
+                Buddy::set_next(addr, state.heads[0]);
+                state.heads[0] = addr;
+                state.free_pages += 1;
+            }
+        }
+        assert_eq!(state.free_pages, bitmap.free_pages());
+        state.bitmap = Some(bitmap);
+        state.compact();
+    }
+
+    pub fn occupied(&self, pfn: usize) -> Option<bool> {
+        self.state
+            .lock()
+            .bitmap
+            .as_ref()
+            .expect("Buddy bitmap not initialized")
+            .occupied(pfn)
+    }
+
+    pub fn alloc(&self, order: usize) -> Option<PageNumber> {
+        self.state.lock().alloc(order)
+    }
+
+    /// The caller must return exactly one live allocation with its original order,
+    /// after all users and ownership-dependent hardware mappings have ceased.
+    /// The permanent kernel identity map may remain. The bitmap detects free
+    /// pages but cannot distinguish allocations from permanent reservations.
+    pub unsafe fn free(&self, page: PageNumber, order: usize) {
+        self.state.lock().free(page, order);
     }
 
     pub fn alloc_page(&self) -> Option<PageNumber> {
-        for allocator in self.allocators.borrow_mut().iter_mut() {
-            if let Some(page) = allocator.alloc_page() {
-                return Some(page);
-            }
-        }
-        None
+        self.alloc(0)
     }
 
-    pub fn free_page(&self, page: PageNumber) {
-        for allocator in self.allocators.borrow_mut().iter_mut() {
-            if let Some(_) = allocator.free_page(page) {
-                return;
-            }
+    /// Return one page originally obtained through an order-0 allocation.
+    ///
+    /// # Safety
+    /// The caller must own the live allocation and end all users and temporary
+    /// mappings first. An occupied bit alone does not establish ownership.
+    pub unsafe fn free_page(&self, page: PageNumber) {
+        unsafe {
+            self.free(page, 0);
         }
     }
+    pub fn free_pages(&self) -> usize {
+        self.state.lock().free_pages
+    }
 
-    #[allow(dead_code)]
-    pub fn print(&self) {
-        for allocator in self.allocators.borrow().iter() {
-            info!(
-                "Memory Area: start={:08x}, size={:08x}",
-                usize::from(allocator.mem_area.start),
-                usize::from(allocator.mem_area.size)
-            );
+    pub fn counts(&self) -> [usize; MAX_ORDER + 1] {
+        let state = self.state.lock();
+        let mut counts = [0; MAX_ORDER + 1];
+        for (order, count) in counts.iter_mut().enumerate() {
+            let mut addr = state.heads[order];
+            let mut previous = 0;
+            while addr != 0 {
+                assert!(addr > previous, "Free list cycle or ordering error");
+                assert_eq!(addr & ((PAGE_SIZE << order) - 1), 0);
+                let bitmap = state.bitmap.as_ref().unwrap();
+                let first = addr / PAGE_SIZE;
+                let end = first.checked_add(1 << order).expect("Block PFN overflow");
+                for pfn in first..end {
+                    assert_eq!(
+                        bitmap.occupied(pfn),
+                        Some(false),
+                        "Occupied page in free list"
+                    );
+                }
+                previous = addr;
+                *count += 1;
+                addr = Buddy::next(addr);
+            }
         }
+        assert_eq!(
+            counts
+                .iter()
+                .enumerate()
+                .map(|(o, n)| n << o)
+                .sum::<usize>(),
+            state.free_pages
+        );
+        assert_eq!(
+            state.bitmap.as_ref().unwrap().free_pages(),
+            state.free_pages
+        );
+        counts
     }
 }

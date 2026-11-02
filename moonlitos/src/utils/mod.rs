@@ -1,31 +1,41 @@
 pub mod log;
 
-use core::cell::UnsafeCell;
+use core::ops::{Deref, DerefMut};
 
-pub struct KernelGlobal<T>(UnsafeCell<Option<T>>);
+use spin::Mutex;
 
-unsafe impl<T: Send + Sync> Sync for KernelGlobal<T> {}
+pub struct KernelGlobal<T>(Mutex<Option<T>>);
+
+unsafe impl<T: Send> Sync for KernelGlobal<T> {}
 
 impl<T> KernelGlobal<T> {
     pub const fn new() -> Self {
-        Self(UnsafeCell::new(None))
+        Self(Mutex::new(None))
     }
 
-    pub unsafe fn init(&self, value: T) {
-        unsafe {
-            assert!(
-                (*self.0.get()).is_none(),
-                "Global data already initialized!"
-            );
-            *self.0.get() = Some(value)
-        };
+    pub fn init(&self, value: T) {
+        let mut guard = self.0.lock();
+        assert!(guard.is_none(), "Global data already initialized!");
+        *guard = Some(value);
     }
 
-    pub fn get(&self) -> &T {
-        unsafe {
-            (*self.0.get())
-                .as_ref()
-                .expect("Global data not initialized!")
-        }
+    pub fn get(&self) -> KernelGlobalGuard<'_, T> {
+        KernelGlobalGuard(self.0.lock())
+    }
+}
+
+pub struct KernelGlobalGuard<'a, T>(spin::MutexGuard<'a, Option<T>>);
+
+impl<'a, T> Deref for KernelGlobalGuard<'a, T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        self.0.as_ref().expect("Global data not initialized!")
+    }
+}
+
+impl<'a, T> DerefMut for KernelGlobalGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        self.0.as_mut().expect("Global data not initialized!")
     }
 }

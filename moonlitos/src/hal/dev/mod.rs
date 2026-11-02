@@ -54,6 +54,7 @@ pub struct FdtProperty {
 
 impl Fdt {
     pub fn new(fdt_addr: usize) -> Self {
+        assert_ne!(fdt_addr, 0, "FDT address must not be null");
         let header = unsafe { &*(fdt_addr as *const FdtHeader) };
         assert_eq!(
             u32::from_be(header.magic),
@@ -76,7 +77,20 @@ impl Fdt {
         );
         Self { header }
     }
-    pub fn get_mem_reserve_entry(&self) -> Option<&FdtMemReserveEntry> {
+    /// Address of the FDT blob, which must remain reserved while its nodes are in use.
+    pub fn address(&self) -> usize {
+        self.header as *const FdtHeader as usize
+    }
+    /// Size in bytes of the complete FDT blob, including its header.
+    pub fn total_size(&self) -> usize {
+        u32::from_be(self.header.total_size) as usize
+    }
+    /// Resolve a property name without acquiring the global FDT lock.
+    /// Use this method while holding an `FDT.get()` guard.
+    pub fn property_name(&self, property: &FdtProperty) -> Option<&'static CStr> {
+        self.get_string(u32::from_be(property.name_offset) as usize)
+    }
+    pub fn get_mem_reserve_entry(&self) -> Option<&'static FdtMemReserveEntry> {
         let mem_rsvmap_addr = (self.header as *const FdtHeader as usize)
             + u32::from_be(self.header.off_mem_rsvmap) as usize;
         let entry = unsafe { &*(mem_rsvmap_addr as *const FdtMemReserveEntry) };
@@ -85,7 +99,7 @@ impl Fdt {
         }
         Some(entry)
     }
-    pub fn get_node(&self) -> Option<&FdtNode> {
+    pub fn get_node(&self) -> Option<&'static FdtNode> {
         let mut dt_struct_addr = (self.header as *const FdtHeader as usize)
             + u32::from_be(self.header.off_dt_struct) as usize;
         let mut token = u32::from_be(unsafe { *(dt_struct_addr as *const u32) });
@@ -105,7 +119,7 @@ impl Fdt {
         }
         Some(unsafe { &*(dt_struct_addr as *const FdtNode) })
     }
-    pub fn get_string(&self, offset: usize) -> Option<&CStr> {
+    pub fn get_string(&self, offset: usize) -> Option<&'static CStr> {
         if offset >= u32::from_be(self.header.size_dt_strings) as usize {
             return None;
         }
@@ -134,7 +148,7 @@ impl Fdt {
             trace!("No FDT memory reserve entries found");
         }
         if let Some(root_node) = self.get_node() {
-            root_node.print();
+            root_node.print_with_fdt(self);
         } else {
             trace!("No FDT root node found");
         }
@@ -151,7 +165,7 @@ impl FdtMemReserveEntry {
     pub fn is_terminator(&self) -> bool {
         self.address_be == 0 && self.size_be == 0
     }
-    pub fn next(&self) -> Option<&FdtMemReserveEntry> {
+    pub fn next(&self) -> Option<&'static FdtMemReserveEntry> {
         let next_entry_addr = (self as *const FdtMemReserveEntry as usize)
             + core::mem::size_of::<FdtMemReserveEntry>();
         let next_entry = unsafe { &*(next_entry_addr as *const FdtMemReserveEntry) };
@@ -168,6 +182,10 @@ impl FdtNode {
     }
     #[allow(unused)]
     pub fn print(&self) {
+        let fdt = FDT.get();
+        self.print_with_fdt(&fdt);
+    }
+    fn print_with_fdt(&self, fdt: &Fdt) {
         trace!(
             "FDT Node: {}",
             self.get_name().to_str().unwrap_or("<invalid UTF-8>")
@@ -176,7 +194,7 @@ impl FdtNode {
         while let Some(prop) = property {
             trace!(
                 "  Property: {} (length={})",
-                prop.get_name()
+                fdt.property_name(prop)
                     .unwrap_or(CStr::from_bytes_with_nul(b"<invalid name>\0").unwrap())
                     .to_str()
                     .unwrap_or("<invalid UTF-8>"),
@@ -185,15 +203,15 @@ impl FdtNode {
             property = prop.next();
         }
         if let Some(child) = self.get_child() {
-            child.print();
+            child.print_with_fdt(fdt);
             let mut sibling = child.get_next();
             while let Some(sib) = sibling {
-                sib.print();
+                sib.print_with_fdt(fdt);
                 sibling = sib.get_next();
             }
         }
     }
-    pub fn get_property(&self) -> Option<&FdtProperty> {
+    pub fn get_property(&self) -> Option<&'static FdtProperty> {
         let mut offset = 4usize; // Skip node token
         offset += self.get_name().count_bytes() + 1; // Skip node name
         offset = (offset + 3) & !3; // Align to 4 bytes
@@ -226,7 +244,7 @@ impl FdtNode {
             }
         }
     }
-    pub fn get_child(&self) -> Option<&FdtNode> {
+    pub fn get_child(&self) -> Option<&'static FdtNode> {
         let base_addr = self.get_property_end(); // Start of child nodes, after properties
         let mut offset = 0;
         loop {
@@ -287,7 +305,7 @@ impl FdtNode {
             }
         }
     }
-    pub fn get_next(&self) -> Option<&FdtNode> {
+    pub fn get_next(&self) -> Option<&'static FdtNode> {
         let base_addr = self.get_end();
         let mut offset = 0;
         loop {
@@ -316,16 +334,12 @@ impl FdtNode {
 }
 
 impl FdtProperty {
-    pub fn get_name(&self) -> Option<&'static CStr> {
-        let fdt = FDT.get();
-        fdt.get_string(u32::from_be(self.name_offset) as usize)
-    }
-    pub fn get_value(&self) -> &[u8] {
+    pub fn get_value(&self) -> &'static [u8] {
         unsafe {
             core::slice::from_raw_parts((&self.value) as *const u8, u32::from_be(self.len) as usize)
         }
     }
-    pub fn next(&self) -> Option<&FdtProperty> {
+    pub fn next(&self) -> Option<&'static FdtProperty> {
         let mut next_prop_addr =
             (self.value.as_ptr() as usize) + ((u32::from_be(self.len) as usize + 3) & !3);
         loop {
@@ -346,6 +360,6 @@ impl FdtProperty {
 }
 
 pub fn fdt_init(fdt_addr: usize) {
-    unsafe { FDT.init(Fdt::new(fdt_addr)) };
+    FDT.init(Fdt::new(fdt_addr));
     return;
 }

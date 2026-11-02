@@ -1,123 +1,96 @@
-extern crate alloc;
-
 use core::alloc::{GlobalAlloc, Layout};
-use core::cell::RefCell;
 use core::ptr;
 
-use crate::mm::{Address, PAGE_MGR};
+use talc::{TalcLock, source::GlobalAllocSource};
 
-pub struct KernelAllocator {
-    begin: RefCell<*mut AllocArea>,
+use super::{PAGE_MGR, PAGE_SIZE, PageNumber, page::MAX_ORDER};
+
+/// Backing allocations are whole buddy blocks. This is not the global object
+/// allocator: Talc subdivides these blocks and keeps their original layouts.
+#[derive(Debug)]
+struct BuddySource;
+
+impl BuddySource {
+    fn order(layout: Layout) -> Option<usize> {
+        let bytes = layout
+            .size()
+            .max(layout.align())
+            .max(PAGE_SIZE)
+            .checked_next_power_of_two()?;
+        let order = (bytes / PAGE_SIZE).trailing_zeros() as usize;
+        (order <= MAX_ORDER).then_some(order)
+    }
 }
 
-struct AllocArea {
-    start: usize,
-    end: usize,
-    next: *mut AllocArea,
+// SAFETY: each successful allocation exclusively owns an aligned buddy block
+// at least as large as the layout. Talc's GlobalAllocSource returns its exact
+// original pointer and layout only after the heap is no longer referenced.
+unsafe impl GlobalAlloc for BuddySource {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let Some(order) = Self::order(layout) else {
+            return ptr::null_mut();
+        };
+        PAGE_MGR
+            .get()
+            .alloc(order)
+            // Both current boot paths directly address physical RAM. If the
+            // kernel adopts a direct map, translate here and invert in dealloc.
+            .map_or(ptr::null_mut(), |page| usize::from(page) as *mut u8)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let order = Self::order(layout).expect("Invalid buddy backing layout");
+        let page = PageNumber::from_index(ptr as usize / PAGE_SIZE);
+        unsafe {
+            PAGE_MGR.get().free(page, order);
+        }
+    }
 }
 
-unsafe impl Sync for AllocArea {}
-unsafe impl Send for AllocArea {}
-unsafe impl Sync for KernelAllocator {}
-
-#[global_allocator]
-pub static KERNEL_ALLOCATOR: KernelAllocator = KernelAllocator {
-    begin: RefCell::new(core::ptr::null_mut()),
-};
+/// No pages are reserved by this initializer. The first object allocation asks
+/// the existing page manager for memory. GlobalAllocSource stores bookkeeping
+/// in its own backing blocks and returns empty heaps to the same page manager.
+/// Its initial metadata heap remains live for this static allocator's lifetime.
+///
+/// Lock order: Talc -> PAGE_MGR -> buddy. Never allocate while holding a page
+/// manager guard, or from an interrupt that can preempt a heap lock holder.
+pub(super) struct KernelAllocator {
+    inner: TalcLock<spin::Mutex<()>, GlobalAllocSource<BuddySource>>,
+}
 
 impl KernelAllocator {
-    pub fn init(&self) {
-        let begin = Address::from(
-            PAGE_MGR
-                .get()
-                .alloc_page()
-                .expect("Failed to allocate page for kernel allocator"),
-        );
-        let begin_ptr = usize::from(begin) as *mut AllocArea;
-        unsafe {
-            begin_ptr.write(AllocArea {
-                start: begin_ptr as usize,
-                end: begin_ptr as usize + core::mem::size_of::<AllocArea>(),
-                next: ptr::null_mut(),
-            });
-        }
-        self.begin.replace(begin_ptr);
-        log::info!("Kernel allocator initialized at {:#x}", begin_ptr as usize);
+    fn supported(layout: Layout) -> bool {
+        let limit = PAGE_SIZE << MAX_ORDER;
+        layout.size() <= limit && layout.align() <= limit
     }
 }
 
+// SAFETY: valid requests are delegated to Talc under its lock. Requests that
+// cannot fit any buddy block are rejected before Talc adds its heap metadata:
+// Talc 5.1.1 constructs its backing Layout unchecked after adding that overhead.
 unsafe impl GlobalAlloc for KernelAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if layout.size() >= 4096 || layout.align() >= 4096 {
+        if !Self::supported(layout) {
             return ptr::null_mut();
         }
+        unsafe { self.inner.alloc(layout) }
+    }
 
-        let mut current_ptr = *self.begin.borrow();
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         unsafe {
-            while !(*current_ptr).next.is_null() {
-                let next_ptr = (*current_ptr).next;
-                let aligned_start =
-                    ((*current_ptr).end + core::mem::size_of::<AllocArea>() + layout.align() - 1)
-                        & !(layout.align() - 1);
-                if (*next_ptr).start >= aligned_start
-                    && (*next_ptr).start - aligned_start >= layout.size()
-                {
-                    let new_area =
-                        (aligned_start - core::mem::size_of::<AllocArea>()) as *mut AllocArea;
-                    (*new_area) = AllocArea {
-                        start: aligned_start - core::mem::size_of::<AllocArea>(),
-                        end: aligned_start + layout.size(),
-                        next: next_ptr,
-                    };
-                    (*current_ptr).next = new_area;
-                    return aligned_start as *mut u8;
-                }
-                current_ptr = next_ptr;
-            }
-            let mut aligned_start =
-                ((*current_ptr).end + core::mem::size_of::<AllocArea>() + layout.align() - 1)
-                    & !(layout.align() - 1);
-            let current_page = (*current_ptr).end >> 12;
-            let alloc_end_page = (aligned_start + layout.size() - 1) >> 12;
-            if alloc_end_page != current_page {
-                let new_page = PAGE_MGR
-                    .get()
-                    .alloc_page()
-                    .expect("Failed to allocate page for kernel allocator");
-                let new_page_addr = usize::from(Address::from(new_page));
-                aligned_start =
-                    (new_page_addr + core::mem::size_of::<AllocArea>() + layout.align() - 1)
-                        & !(layout.align() - 1);
-                let new_page_end = new_page_addr + 4096;
-                if aligned_start + layout.size() > new_page_end {
-                    return ptr::null_mut();
-                }
-            }
-            let new_area = (aligned_start - core::mem::size_of::<AllocArea>()) as *mut AllocArea;
-            (*new_area) = AllocArea {
-                start: aligned_start - core::mem::size_of::<AllocArea>(),
-                end: aligned_start + layout.size(),
-                next: ptr::null_mut(),
-            };
-            (*current_ptr).next = new_area;
-            aligned_start as *mut u8
+            self.inner.dealloc(ptr, layout);
         }
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
-        if ptr.is_null() {
-            return;
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        if new_size > PAGE_SIZE << MAX_ORDER || !Self::supported(layout) {
+            return ptr::null_mut();
         }
-        let mut current_ptr = *self.begin.borrow();
-        unsafe {
-            while !(*current_ptr).next.is_null() {
-                let next_ptr = (*current_ptr).next;
-                if (*next_ptr).start + core::mem::size_of::<AllocArea>() == ptr as usize {
-                    (*current_ptr).next = (*next_ptr).next;
-                    return;
-                }
-                current_ptr = next_ptr;
-            }
-        }
+        unsafe { self.inner.realloc(ptr, layout, new_size) }
     }
 }
+
+#[global_allocator]
+pub(super) static KERNEL_ALLOCATOR: KernelAllocator = KernelAllocator {
+    inner: TalcLock::new(GlobalAllocSource::with_block_size(BuddySource, PAGE_SIZE)),
+};

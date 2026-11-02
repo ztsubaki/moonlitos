@@ -1,11 +1,13 @@
 .PHONY:rv64 la64 all run debug clean fmt
 
 QEMU_RV64=qemu-system-riscv64 -M virt -nographic
-QEMU_LA64=qemu-system-loongarch64 -M virt -nographic
+QEMU_LA64=qemu-system-loongarch64 -m 1G -M virt -nographic
 
 SRC=$(shell find moonlitos/src -name "*.rs")
 SRC += $(shell find moonlitos/src -name "*.asm")
 SRC += $(shell find moonlitos/src -name "*.ld")
+SRC += moonlitos/Cargo.toml moonlitos/Cargo.lock moonlitos/.cargo/config.toml
+
 
 all: $(arch)
 
@@ -56,6 +58,7 @@ run-la64:moonlitos-la64.elf
 
 debug-la64:moonlitos-debug-la64.elf
 	tmux new-session -s "qemu" \; send-keys "$(QEMU_LA64) -kernel moonlitos-debug-la64.elf -s -S" C-m \; split-window -h \; send-keys "loongarch64-elf-gdb -ex 'file moonlitos-debug-la64.elf' -ex 'target remote localhost:1234'" C-m \; attach
+
 
 fmt:
 	cd moonlitos && cargo fmt

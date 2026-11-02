@@ -24,6 +24,7 @@ SECTIONS
     }
     edata = .;
 
+    . = ALIGN(8);
     sbss = .;
     .bss : {
         . = ALIGN(4K);
@@ -37,4 +38,9 @@ SECTIONS
     ebss = .;
     . = ALIGN(4K);
     DATA_START = .;
+
+    /DISCARD/ : {
+        *(.eh_frame)
+        *(.comment)
+    }
 }
