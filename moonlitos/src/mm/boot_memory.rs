@@ -1,8 +1,8 @@
 use core::{mem, slice};
+use fdt_raw::{Fdt, Node, data::Bytes};
 use log::info;
 
-use super::dev::{Fdt, FdtNode};
-use crate::mm::PAGE_SIZE;
+use super::PAGE_SIZE;
 
 unsafe extern "C" {
     fn DATA_START();
@@ -46,51 +46,47 @@ impl BootMemoryRegions {
     }
 }
 
-fn property(fdt: &Fdt, node: &FdtNode, name: &str) -> Option<&'static [u8]> {
-    let mut prop = node.get_property();
-    while let Some(p) = prop {
-        if fdt.property_name(p).and_then(|n| n.to_str().ok()) == Some(name) {
-            return Some(p.get_value());
-        }
-        prop = p.next();
-    }
-    None
-}
-
-fn cells(fdt: &Fdt, node: &FdtNode, name: &str, default: usize) -> usize {
-    let count = property(fdt, node, name)
-        .map(|v| u32::from_be_bytes(v.try_into().expect("Invalid cell count")) as usize)
+fn cells(node: &Node<'_>, name: &str, default: usize) -> usize {
+    let count = node
+        .find_property(name)
+        .map(|p| {
+            assert_eq!(p.len(), 4, "Invalid cell count");
+            p.as_u32().expect("Invalid cell count") as usize
+        })
         .unwrap_or(default);
     assert!((1..=2).contains(&count), "Unsupported address/size cells");
     count
 }
 
 fn read_cells(bytes: &[u8]) -> usize {
-    bytes.chunks_exact(4).fold(0usize, |value, cell| {
-        let next = u32::from_be_bytes(cell.try_into().unwrap()) as usize;
-        value
-            .checked_mul(1usize << 32)
-            .unwrap()
-            .checked_add(next)
-            .unwrap()
-    })
+    let mut reader = Bytes::new(bytes).reader();
+    let value = match bytes.len() {
+        4 => u64::from(reader.read_u32().unwrap()),
+        8 => reader.read_u64().unwrap(),
+        _ => unreachable!("Unsupported address/size cells"),
+    };
+    usize::try_from(value).expect("Memory cell overflow")
 }
 
+// Keep strict tuple length checks and the existing reserved-memory cell
+// fallback; the library's node.reg() uses independent spec defaults.
 fn visit_reg(
-    fdt: &Fdt,
-    node: &FdtNode,
+    node: &Node<'_>,
     ac: usize,
     sc: usize,
     usable: bool,
     visit: &mut impl FnMut(usize, usize, bool),
 ) {
-    if property(fdt, node, "status").is_some_and(|s| s != b"okay\0" && s != b"ok\0") {
+    if node
+        .find_property("status")
+        .is_some_and(|p| p.as_slice() != b"okay\0" && p.as_slice() != b"ok\0")
+    {
         return;
     }
-    if let Some(reg) = property(fdt, node, "reg") {
+    if let Some(reg) = node.find_property("reg").map(|p| p.data()) {
         let stride = (ac + sc) * 4;
         assert_eq!(reg.len() % stride, 0, "Invalid memory reg");
-        for entry in reg.chunks_exact(stride) {
+        for entry in reg.as_slice().chunks_exact(stride) {
             let start = read_cells(&entry[..ac * 4]);
             let size = read_cells(&entry[ac * 4..]);
             start.checked_add(size).expect("Memory range overflow");
@@ -102,49 +98,59 @@ fn visit_reg(
 }
 
 /// Visit every source without allocating a temporary region array.
-fn visit_regions(fdt: &Fdt, mut visit: impl FnMut(usize, usize, bool)) {
-    let root = fdt.get_node().expect("Missing FDT root");
-    let ac = cells(fdt, root, "#address-cells", 2);
-    let sc = cells(fdt, root, "#size-cells", 1);
-    let mut node = root.get_child();
-    while let Some(n) = node {
-        let name = n.get_name().to_str().unwrap_or("");
-        if name == "memory" || name.starts_with("memory@") {
-            if property(fdt, n, "device_type") == Some(&b"memory\0"[..]) {
-                visit_reg(fdt, n, ac, sc, true, &mut visit);
+fn visit_regions(fdt: &Fdt<'_>, mut visit: impl FnMut(usize, usize, bool)) {
+    let mut nodes = fdt.all_nodes();
+    let root = nodes.next().expect("Missing FDT root");
+    assert_eq!(root.name(), "", "Invalid FDT root");
+    let ac = cells(&root, "#address-cells", 2);
+    let sc = cells(&root, "#size-cells", 1);
+    let mut reserved_cells = None;
+    for node in nodes {
+        match node.level() {
+            1 => {
+                reserved_cells = None;
+                let name = node.name();
+                if name == "memory" || name.starts_with("memory@") {
+                    if node
+                        .find_property("device_type")
+                        .is_some_and(|p| p.as_slice() == b"memory\0")
+                    {
+                        visit_reg(&node, ac, sc, true, &mut visit);
+                    }
+                } else if name == "reserved-memory" {
+                    let rac = cells(&node, "#address-cells", ac);
+                    let rsc = cells(&node, "#size-cells", sc);
+                    assert!(
+                        node.find_property("ranges").is_none_or(|p| p.is_empty()),
+                        "Translated reserved-memory is unsupported"
+                    );
+                    reserved_cells = Some((rac, rsc));
+                }
             }
-        } else if name == "reserved-memory" {
-            let rac = cells(fdt, n, "#address-cells", ac);
-            let rsc = cells(fdt, n, "#size-cells", sc);
-            assert!(
-                property(fdt, n, "ranges").is_none_or(|v| v.is_empty()),
-                "Translated reserved-memory is unsupported"
-            );
-            let mut child = n.get_child();
-            while let Some(c) = child {
-                visit_reg(fdt, c, rac, rsc, false, &mut visit);
-                child = c.get_next();
+            2 => {
+                if let Some((rac, rsc)) = reserved_cells {
+                    visit_reg(&node, rac, rsc, false, &mut visit);
+                }
             }
+            _ => {}
         }
-        node = n.get_next();
     }
-    fdt.address()
-        .checked_add(fdt.total_size())
+    let address = fdt.as_slice().as_ptr() as usize;
+    address
+        .checked_add(fdt.header().totalsize as usize)
         .expect("FDT range overflow");
-    visit(fdt.address(), fdt.total_size(), false);
-    let mut entry = fdt.get_mem_reserve_entry();
-    while let Some(e) = entry {
-        let start = usize::try_from(e.address()).unwrap();
-        let size = usize::try_from(e.size()).unwrap();
+    visit(address, fdt.header().totalsize as usize, false);
+    for entry in fdt.memory_reservations() {
+        let start = usize::try_from(entry.address).expect("Reserved address overflow");
+        let size = usize::try_from(entry.size).expect("Reserved size overflow");
         start.checked_add(size).expect("Reserved range overflow");
         if size != 0 {
             visit(start, size, false);
         }
-        entry = e.next();
     }
 }
 
-pub(super) fn collect(fdt: &Fdt) -> BootMemoryRegions {
+pub(super) fn collect(fdt: &Fdt<'_>) -> BootMemoryRegions {
     let table_start = DATA_START as *const () as usize;
     assert_ne!(table_start, 0, "Null memory region table address");
     assert_eq!(

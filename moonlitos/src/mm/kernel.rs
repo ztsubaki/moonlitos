@@ -3,8 +3,8 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use super::{PAGE_SIZE, pagetable::KernelPageTable};
-use crate::{arch::mmu, hal::MemoryRegion, utils::KernelGlobal};
+use super::{PAGE_SIZE, boot_memory::MemoryRegion, pagetable::KernelPageTable};
+use crate::{arch::mmu, utils::KernelGlobal};
 
 pub(super) struct KernelSpace {
     pub(super) table: KernelPageTable,

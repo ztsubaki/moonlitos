@@ -1,10 +1,7 @@
-mod boot_memory;
-mod dev;
 mod fw;
 
+use fdt_raw::Fdt;
 use log::{info, warn};
-
-pub(crate) use boot_memory::{BootMemoryRegions, MemoryRegion};
 
 pub use fw::console_putchar;
 pub fn shutdown() -> ! {
@@ -12,7 +9,7 @@ pub fn shutdown() -> ! {
     fw::shutdown()
 }
 
-pub(crate) fn hw_init(a1: usize) -> BootMemoryRegions {
+pub(crate) fn hw_init(a1: usize) -> Fdt<'static> {
     let fdt_addr = a1 as *const u32;
     let address = if a1 != 0
         && a1 % core::mem::align_of::<u32>() == 0
@@ -34,8 +31,8 @@ pub(crate) fn hw_init(a1: usize) -> BootMemoryRegions {
             None
         }
     });
-    let address = address.expect("No FDT found; cannot initialize boot memory");
-    dev::fdt_init(address);
-    let fdt = dev::FDT.get();
-    boot_memory::collect(&fdt)
+    let address = address.expect("No FDT found; cannot initialize hardware");
+    // Firmware supplies a readable, immutable blob. MM reserves the whole
+    // blob before enabling allocation, so later boot discovery may borrow it.
+    unsafe { Fdt::from_ptr(address as *mut u8) }.expect("Invalid boot FDT")
 }

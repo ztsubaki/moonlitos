@@ -1,12 +1,15 @@
 mod allocator;
 mod bitmap;
+mod boot_memory;
 pub(crate) mod kernel;
 mod page;
 pub mod pagetable;
 pub(crate) mod tests;
 
-use crate::{hal, utils::KernelGlobal};
+use self::boot_memory::MemoryRegion;
+use crate::utils::KernelGlobal;
 use core::ops::{Add, Sub};
+use fdt_raw::Fdt;
 use log::info;
 
 pub const PAGE_SIZE: usize = 4096;
@@ -122,7 +125,7 @@ fn page_align_up(addr: usize) -> usize {
 
 /// Find bitmap backing RAM before the buddy lists exist. Keep the temporary
 /// region table intact until every region has been converted into bitmap bits.
-fn find_bitmap_storage(areas: &[hal::MemoryRegion], table_limit: usize, bytes: usize) -> usize {
+fn find_bitmap_storage(areas: &[MemoryRegion], table_limit: usize, bytes: usize) -> usize {
     let storage_size = page_align_up(bytes);
     for area in areas.iter().filter(|a| a.usable) {
         let mut candidate = page_align_up(area.start.max(table_limit));
@@ -144,7 +147,8 @@ fn find_bitmap_storage(areas: &[hal::MemoryRegion], table_limit: usize, bytes: u
     panic!("No available RAM for physical page bitmap");
 }
 
-pub(crate) fn init(memory: hal::BootMemoryRegions) {
+pub(crate) fn init(fdt: &Fdt<'_>) {
+    let memory = boot_memory::collect(fdt);
     // Keep the descriptor pages reserved until heap-backed mapping ranges have
     // been copied. Only then may buddy reuse the temporary region table.
     let (bitmap, table_start, table_end, table_limit, region_count, memory) = {

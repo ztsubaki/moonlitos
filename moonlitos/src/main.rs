@@ -69,8 +69,8 @@ pub extern "C" fn os_main(_a0: usize, a1: usize) -> ! {
         ebss as *const () as usize,
         ebss as *const () as usize - sbss as *const () as usize
     );
-    let memory = hal::hw_init(a1);
-    mm::init(memory);
+    let fdt = hal::hw_init(a1);
+    mm::init(&fdt);
 
     mm::tests::run();
 
