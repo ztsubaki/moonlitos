@@ -1,19 +1,126 @@
 mod allocator;
 mod bitmap;
-mod boot_memory;
 pub(crate) mod kernel;
 mod page;
 pub mod pagetable;
 pub(crate) mod tests;
 
-use self::boot_memory::MemoryRegion;
 use crate::utils::KernelGlobal;
-use core::ops::{Add, Sub};
-use fdt_raw::Fdt;
+use core::{
+    alloc::{GlobalAlloc, Layout},
+    ops::{Add, Sub},
+    ptr,
+};
 use log::info;
+use pagetable::{PageTable, PageTableMemory, PhysAddr};
 
 pub const PAGE_SIZE: usize = 4096;
-pub static PAGE_MGR: KernelGlobal<page::PageManager> = KernelGlobal::new();
+static PAGE_MGR: KernelGlobal<page::PageManager<'static>> = KernelGlobal::new();
+
+// Both consumers get physical RAM through adapters defined here. Lock order:
+// Talc -> PAGE_MGR -> buddy. Page allocation must not use the object heap.
+
+/// Backing allocations are whole buddy blocks. This is not the global object
+/// allocator: Talc subdivides these blocks and keeps their original layouts.
+#[derive(Debug)]
+struct BuddySource;
+
+impl BuddySource {
+    fn order(layout: Layout) -> Option<usize> {
+        let bytes = layout
+            .size()
+            .max(layout.align())
+            .max(PAGE_SIZE)
+            .checked_next_power_of_two()?;
+        let order = (bytes / PAGE_SIZE).trailing_zeros() as usize;
+        (order <= page::MAX_ORDER).then_some(order)
+    }
+}
+
+// SAFETY: each successful allocation exclusively owns an aligned buddy block
+// at least as large as the layout. Talc's GlobalAllocSource returns its exact
+// original pointer and layout only after the heap is no longer referenced.
+unsafe impl GlobalAlloc for BuddySource {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let Some(order) = Self::order(layout) else {
+            return ptr::null_mut();
+        };
+        PAGE_MGR
+            .get()
+            .alloc(order)
+            // Both current boot paths directly address physical RAM. If the
+            // kernel adopts a direct map, translate here and invert in dealloc.
+            .map_or(ptr::null_mut(), |page| usize::from(page) as *mut u8)
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        let order = Self::order(layout).expect("Invalid buddy backing layout");
+        let page = PageNumber::from_index(ptr as usize / PAGE_SIZE);
+        unsafe {
+            PAGE_MGR.get().free(page, order);
+        }
+    }
+}
+
+#[global_allocator]
+static KERNEL_ALLOCATOR: allocator::KernelAllocator<BuddySource> =
+    allocator::KernelAllocator::new(BuddySource, PAGE_SIZE, PAGE_SIZE << page::MAX_ORDER);
+
+struct KernelFrames;
+
+impl From<PageNumber> for PhysAddr {
+    fn from(page: PageNumber) -> Self {
+        Self::new(usize::from(page))
+    }
+}
+
+// SAFETY: the buddy owns distinct physical frames. Boot direct access and the
+// architecture's permanent identity PTEs/DMW use the same allocator RAM pointers.
+unsafe impl PageTableMemory for KernelFrames {
+    fn alloc_frame() -> Option<PhysAddr> {
+        PAGE_MGR.get().alloc_page().map(PhysAddr::from)
+    }
+    unsafe fn free_frame(frame: PhysAddr) {
+        unsafe {
+            PAGE_MGR
+                .get()
+                .free_page(PageNumber::from_index(frame.as_usize() / PAGE_SIZE));
+        }
+    }
+    unsafe fn frame_ptr(frame: PhysAddr) -> *mut u8 {
+        frame.as_usize() as *mut u8
+    }
+}
+
+/// Concrete kernel choices; no virtual dispatch or architecture-specific walker.
+type KernelPageTable = PageTable<crate::arch::pagetable::Format, KernelFrames>;
+
+/// Physical memory layout supplied to MM at boot, independent of firmware ABI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemoryKind {
+    Ram,
+    Reserved,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MemoryRegion {
+    pub start: usize,
+    pub size: usize,
+    pub kind: MemoryKind,
+}
+
+/// Return the RAM pages covering a completed byte range. Already-free pages
+/// are ignored, so repeating a return before reuse leaves the free lists intact.
+///
+/// # Safety
+/// No user may still access any page covered by the rounded range.
+pub(crate) unsafe fn release_memory(range: core::ops::Range<usize>) -> usize {
+    if range.is_empty() {
+        return 0;
+    }
+    let pages = range.start / PAGE_SIZE..range.end.div_ceil(PAGE_SIZE);
+    unsafe { PAGE_MGR.get().release_pages(pages) }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Address {
@@ -123,159 +230,94 @@ fn page_align_up(addr: usize) -> usize {
         & !(PAGE_SIZE - 1)
 }
 
-/// Find bitmap backing RAM before the buddy lists exist. Keep the temporary
-/// region table intact until every region has been converted into bitmap bits.
-fn find_bitmap_storage(areas: &[MemoryRegion], table_limit: usize, bytes: usize) -> usize {
+/// Find the first page-aligned metadata block inside this RAM region.
+fn find_bitmap_storage(
+    areas: &[MemoryRegion],
+    ram: &MemoryRegion,
+    kernel: &core::ops::Range<usize>,
+    bytes: usize,
+) -> usize {
     let storage_size = page_align_up(bytes);
-    for area in areas.iter().filter(|a| a.usable) {
-        let mut candidate = page_align_up(area.start.max(table_limit));
-        let ram_end = (area.start + area.size) & !(PAGE_SIZE - 1);
-        while let Some(end) = candidate.checked_add(storage_size) {
-            if end > ram_end {
-                break;
-            }
-            let conflict = areas
-                .iter()
-                .find(|a| !a.usable && overlaps(candidate, end, a.start, a.start + a.size));
-            if let Some(reserved) = conflict {
-                candidate = page_align_up(reserved.start + reserved.size);
-            } else {
-                return candidate;
-            }
+    let mut candidate = page_align_up(ram.start.max(PAGE_SIZE));
+    let ram_end = (ram.start + ram.size) & !(PAGE_SIZE - 1);
+    while let Some(end) = candidate.checked_add(storage_size) {
+        if end > ram_end {
+            break;
         }
+        if overlaps(candidate, end, kernel.start, kernel.end) {
+            candidate = kernel.end;
+            continue;
+        }
+        let conflict = areas.iter().find(|a| {
+            a.kind == MemoryKind::Reserved && overlaps(candidate, end, a.start, a.start + a.size)
+        });
+        let Some(reserved) = conflict else {
+            return candidate;
+        };
+        let Some(next) = (reserved.start + reserved.size).checked_next_multiple_of(PAGE_SIZE)
+        else {
+            break;
+        };
+        candidate = next;
     }
-    panic!("No available RAM for physical page bitmap");
+    panic!("No space for allocator metadata in RAM at {:#x}", ram.start);
 }
 
-pub(crate) fn init(fdt: &Fdt<'_>) {
-    let memory = boot_memory::collect(fdt);
-    // Keep the descriptor pages reserved until heap-backed mapping ranges have
-    // been copied. Only then may buddy reuse the temporary region table.
-    let (bitmap, table_start, table_end, table_limit, region_count, memory) = {
-        let table_start = memory.table_start();
-        let table_end = memory.table_end();
-        let table_limit = memory.table_limit();
-        let region_count = memory.len();
-        let areas = memory.regions();
-        // A dense PFN bitmap covers RAM and every reservation. Holes between
-        // ranges remain occupied, so no persistent region descriptor is needed.
-        unsafe extern "C" {
-            fn BASE_ADDRESS();
-        }
-        let kernel_start = BASE_ADDRESS as *const () as usize;
-        let first_pfn = areas
-            .iter()
-            .map(|a| a.start / PAGE_SIZE)
-            .min()
-            .unwrap()
-            .min(kernel_start / PAGE_SIZE);
-        let end_pfn = areas
-            .iter()
-            .map(|a| (a.start + a.size).div_ceil(PAGE_SIZE))
-            .max()
-            .unwrap()
-            .max(table_limit / PAGE_SIZE);
-        let page_count = end_pfn.checked_sub(first_pfn).unwrap();
-        let bitmap_bytes = page_count.div_ceil(8);
-        let storage = find_bitmap_storage(areas, table_limit, bitmap_bytes);
-        let mut bitmap = unsafe { bitmap::FrameBitmap::new(first_pfn, page_count, storage) };
-        let managed = bitmap.pfn_range();
-        let storage_end = storage + page_align_up(bitmap_bytes);
-        for area in areas.iter().filter(|a| a.usable) {
-            // Only complete RAM pages can become free.
-            let first = area.start.div_ceil(PAGE_SIZE);
-            let end = (area.start + area.size) / PAGE_SIZE;
-            if first < end {
-                bitmap.set_range(first..end, false);
-            }
-        }
-        // Apply reservations last so overlapping RAM declarations cannot clear
-        // occupied bits. The kernel ends at the start of the region table.
-        for area in areas.iter().filter(|a| !a.usable) {
-            // Any overlap with a reservation occupies the whole page.
-            bitmap.set_range(
-                area.start / PAGE_SIZE..(area.start + area.size).div_ceil(PAGE_SIZE),
-                true,
-            );
-        }
-        // The boot prefix may begin before the bitmap (e.g. RV RAM at 0x80000000).
-        // Intersect explicitly here; the bitmap itself never clips a range.
-        let prefix_end = table_start.div_ceil(PAGE_SIZE).min(managed.end);
-        if managed.start < prefix_end {
-            bitmap.set_range(managed.start..prefix_end, true);
-        }
-        bitmap.set_range(storage / PAGE_SIZE..storage_end / PAGE_SIZE, true);
-        bitmap.set_range(table_start / PAGE_SIZE..table_limit / PAGE_SIZE, true);
-        for pfn in table_start / PAGE_SIZE..table_limit / PAGE_SIZE {
-            assert_eq!(
-                bitmap.occupied(pfn),
-                Some(true),
-                "Region table page must remain reserved"
-            );
-        }
-        for area in areas.iter().filter(|a| !a.usable) {
-            for pfn in area.start / PAGE_SIZE..(area.start + area.size).div_ceil(PAGE_SIZE) {
-                assert_eq!(
-                    bitmap.occupied(pfn),
-                    Some(true),
-                    "Reserved page marked free"
-                );
-            }
-        }
-        for range in [
-            storage / PAGE_SIZE..storage_end / PAGE_SIZE,
-            kernel_start / PAGE_SIZE..table_start / PAGE_SIZE,
-        ] {
-            for pfn in range {
-                assert_eq!(
-                    bitmap.occupied(pfn),
-                    Some(true),
-                    "Kernel or bitmap page marked free"
-                );
-            }
-        }
-        info!(
-            "Bitmap: [{:#x}, {:#x}), PFNs [{:#x}, {:#x}), free_pages={}",
-            storage,
-            storage + bitmap_bytes,
-            first_pfn,
-            end_pfn,
-            bitmap.free_pages()
-        );
-        (
-            bitmap,
-            table_start,
-            table_end,
-            table_limit,
-            region_count,
-            memory,
-        )
-    };
-    PAGE_MGR.init(page::PageManager::new());
-    let mgr = PAGE_MGR.get();
-    unsafe {
-        mgr.initialize(bitmap);
+/// Initialize MM from sorted RAM regions and reservations.
+pub(crate) fn init(areas: &[MemoryRegion]) {
+    unsafe extern "C" {
+        fn BASE_ADDRESS();
+        fn DATA_START();
     }
-    assert_ne!(mgr.free_pages(), 0, "No usable pages");
-    drop(mgr);
-    let ranges = kernel::memory_ranges(memory.regions(), table_start);
-    let probe_ranges = kernel::probe_ranges(memory.regions(), table_start);
-    // No reference into the temporary table survives copying its ranges.
-    drop(memory);
-    let mgr = PAGE_MGR.get();
-    for pfn in table_start / PAGE_SIZE..table_limit / PAGE_SIZE {
-        unsafe {
-            mgr.free_page(PageNumber::from_index(pfn));
+    let kernel = BASE_ADDRESS as *const () as usize..DATA_START as *const () as usize;
+    let mut manager = page::PageManager::new();
+    // Prepend in reverse order so allocation tries low RAM first.
+    for area in areas.iter().rev() {
+        if area.kind != MemoryKind::Ram {
+            continue;
         }
-        assert_eq!(mgr.occupied(pfn), Some(false));
+        let first = area.start.div_ceil(PAGE_SIZE);
+        let end = (area.start + area.size) / PAGE_SIZE;
+        if first >= end {
+            continue;
+        }
+        let bytes = page::PageManager::BITMAP_OFFSET + (end - first).div_ceil(8);
+        let storage = find_bitmap_storage(areas, area, &kernel, bytes);
+        let storage_pages = storage / PAGE_SIZE..(storage + page_align_up(bytes)) / PAGE_SIZE;
+        let mut bitmap = unsafe {
+            bitmap::FrameBitmap::new(
+                first,
+                end - first,
+                storage + page::PageManager::BITMAP_OFFSET,
+            )
+        };
+        bitmap.set_range(first..end, false);
+        if first == 0 {
+            bitmap.set_range(0..1, true); // Null terminates free lists.
+        }
+        let start = first.max(kernel.start / PAGE_SIZE);
+        let stop = end.min(kernel.end / PAGE_SIZE);
+        if start < stop {
+            bitmap.set_range(start..stop, true);
+        }
+        for reserved in areas
+            .iter()
+            .filter(|area| area.kind == MemoryKind::Reserved)
+        {
+            let start = first.max(reserved.start / PAGE_SIZE);
+            let stop = end.min((reserved.start + reserved.size).div_ceil(PAGE_SIZE));
+            if start < stop {
+                bitmap.set_range(start..stop, true);
+            }
+        }
+        bitmap.set_range(storage_pages, true);
+        info!("RAM allocator PFNs [{first:#x}, {end:#x}): metadata at {storage:#x}, {bytes} bytes");
+        unsafe { manager.add_region(storage, bitmap) };
     }
-    info!(
-        "Region table reclaimed: [{:#x}, {:#x}), {} entries, {} pages returned before coalescing",
-        table_start,
-        table_end,
-        region_count,
-        (table_limit - table_start) / PAGE_SIZE
-    );
+    manager.finish_init();
+    assert_ne!(manager.free_pages(), 0, "No usable pages");
+    PAGE_MGR.init(manager);
+    let mgr = PAGE_MGR.get();
     info!(
         "Buddy: max_order={}, free_pages={}, counts={:?}",
         page::MAX_ORDER,
@@ -283,5 +325,5 @@ pub(crate) fn init(fdt: &Fdt<'_>) {
         mgr.counts()
     );
     drop(mgr);
-    kernel::init(ranges, probe_ranges);
+    kernel::init();
 }

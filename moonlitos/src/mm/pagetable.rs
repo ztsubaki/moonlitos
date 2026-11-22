@@ -5,8 +5,6 @@
 //! accumulate explicit flush requests. Remote shootdowns are not implemented.
 //! Stop using a root before zero/Drop. Hardware tests restore its high branch.
 
-use crate::mm::{PAGE_MGR, PAGE_SIZE, PageNumber};
-
 mod table;
 pub use table::PageTable;
 
@@ -24,12 +22,6 @@ impl PhysAddr {
     }
     pub const fn as_usize(self) -> usize {
         self.0
-    }
-}
-
-impl From<PageNumber> for PhysAddr {
-    fn from(page: PageNumber) -> Self {
-        Self(usize::from(page))
     }
 }
 
@@ -144,11 +136,13 @@ pub unsafe trait PageTableEntry: Copy {
 /// # Safety
 /// Geometry and address validation must match the entry encoding. Every accepted
 /// paging-frame address must round-trip without truncation in a table entry.
+/// `flush_local` must invalidate cached translations and walks before reuse.
 pub unsafe trait PagingFormat {
     type Entry: PageTableEntry;
     const VA_BITS: usize;
     const PA_BITS: usize;
     fn vaddr_valid(addr: VirtAddr) -> bool;
+    fn flush_local(request: FlushRequest);
     fn paddr_valid(addr: PhysAddr) -> bool {
         Self::PA_BITS == usize::BITS as usize || addr.as_usize() >> Self::PA_BITS == 0
     }
@@ -164,26 +158,3 @@ pub unsafe trait PageTableMemory {
     unsafe fn free_frame(frame: PhysAddr);
     unsafe fn frame_ptr(frame: PhysAddr) -> *mut u8;
 }
-
-pub struct KernelFrames;
-
-// SAFETY: the buddy owns distinct physical frames. Boot direct access and the
-// architecture's permanent identity PTEs/DMW use the same allocator RAM pointers.
-unsafe impl PageTableMemory for KernelFrames {
-    fn alloc_frame() -> Option<PhysAddr> {
-        PAGE_MGR.get().alloc_page().map(PhysAddr::from)
-    }
-    unsafe fn free_frame(frame: PhysAddr) {
-        unsafe {
-            PAGE_MGR
-                .get()
-                .free_page(PageNumber::from_index(frame.as_usize() / PAGE_SIZE));
-        }
-    }
-    unsafe fn frame_ptr(frame: PhysAddr) -> *mut u8 {
-        frame.as_usize() as *mut u8
-    }
-}
-
-/// Concrete kernel choices; no virtual dispatch or architecture-specific walker.
-pub type KernelPageTable = PageTable<crate::arch::pagetable::Format, KernelFrames>;

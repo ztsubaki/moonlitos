@@ -34,6 +34,10 @@ SECTIONS
         KEEP(*(.bss.stack))
         estack = .;    
         *(.bss .bss.*)
+
+        . = ALIGN(4K);
+        BOOT_MEMORY_START = .;
+        . += 4K;
     }
     ebss = .;
     . = ALIGN(4K);

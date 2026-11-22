@@ -7,10 +7,13 @@ mod arch;
 mod hal;
 mod mm;
 mod utils;
+mod vfs;
 
 use arch::ARCH_NAME;
+use core::panic::PanicInfo;
 use hal::shutdown;
-use log::{error, info, trace};
+use log::{error, info, trace, warn};
+use vfs::VFS;
 
 unsafe extern "C" {
     fn stext();
@@ -26,7 +29,7 @@ unsafe extern "C" {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn os_main(_a0: usize, a1: usize) -> ! {
+pub extern "C" fn os_main(a0: usize, a1: usize, a2: usize) -> ! {
     utils::log::init_logger();
     info!("MoonlitOS is starting at {}", ARCH_NAME);
     trace!("Memory layout:");
@@ -69,16 +72,20 @@ pub extern "C" fn os_main(_a0: usize, a1: usize) -> ! {
         ebss as *const () as usize,
         ebss as *const () as usize - sbss as *const () as usize
     );
-    let fdt = hal::hw_init(a1);
-    mm::init(&fdt);
+    let (memory, tables) = hal::boot::probe(a0, a1, a2);
+    mm::init(memory.regions());
+    hal::init(tables);
+    hal::run_tests();
 
     mm::tests::run();
-
-    info!("Initialization complete, shutting down.");
+    vfs::tests::run();
+    if VFS.lock().filesystems().is_empty() {
+        warn!("No boot found, shutting down.");
+    } else {
+        info!("Initialization complete, shutting down.");
+    }
     shutdown();
 }
-
-use core::panic::PanicInfo;
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {

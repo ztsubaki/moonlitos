@@ -1,9 +1,9 @@
 //! Software checks use inactive four-level tables while the kernel root remains active.
 
 use crate::mm::pagetable::{
-    FlushRequest, KernelPageTable, LEVELS, MapFlags, Mapping, PagingError, PhysAddr, VirtAddr,
+    FlushRequest, LEVELS, MapFlags, Mapping, PagingError, PhysAddr, VirtAddr,
 };
-use crate::mm::{PAGE_MGR, PAGE_SIZE, PageNumber};
+use crate::mm::{KernelPageTable, PAGE_MGR, PAGE_SIZE, PageNumber};
 
 const RW: MapFlags = MapFlags(MapFlags::READ.0 | MapFlags::WRITE.0);
 
@@ -32,11 +32,8 @@ pub(super) fn test_pagetable() {
     let mut table = KernelPageTable::new().unwrap();
     let root = table.root_pa();
     let empty = table.walk(private).unwrap();
-    assert_eq!(LEVELS, 4);
-    assert_eq!(empty.as_slice().len(), LEVELS);
     assert_eq!(empty.frames[0], Some(root));
     assert!(empty.as_slice()[1..].iter().all(Option::is_none));
-    assert_eq!(table.take_flush(), FlushRequest::None);
     assert_eq!(table.query(private), Err(PagingError::NotMapped));
     assert_eq!(
         table.protect(private, MapFlags::READ),

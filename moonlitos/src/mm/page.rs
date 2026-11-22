@@ -1,3 +1,4 @@
+use core::ops::Range;
 use spin::Mutex;
 
 use super::{PAGE_SIZE, PageNumber, bitmap::FrameBitmap};
@@ -10,24 +11,52 @@ struct FreeNode {
     next: usize,
 }
 
-/// List heads and the bitmap descriptor live in kernel static storage.
-pub struct PageManager {
-    state: Mutex<Buddy>,
+/// One buddy owns the free lists; RAM regions only store bitmap metadata.
+pub struct PageManager<'a> {
+    state: Mutex<Buddy<'a>>,
 }
 
-struct Buddy {
+struct Region<'a> {
+    next: Option<&'a mut Region<'a>>,
+    bitmap: FrameBitmap,
+}
+
+struct Buddy<'a> {
     heads: [usize; MAX_ORDER + 1],
     free_pages: usize,
-    bitmap: Option<FrameBitmap>,
+    first: Option<&'a mut Region<'a>>,
 }
 
-impl Buddy {
-    const fn new() -> Self {
-        Self {
-            heads: [0; MAX_ORDER + 1],
-            free_pages: 0,
-            bitmap: None,
+impl<'a> Buddy<'a> {
+    fn regions(&self) -> impl Iterator<Item = &Region<'a>> {
+        core::iter::successors(self.first.as_deref(), |region| region.next.as_deref())
+    }
+
+    fn occupied(&self, pfn: usize) -> Option<bool> {
+        self.regions()
+            .find_map(|region| region.bitmap.occupied(pfn))
+    }
+
+    fn set_block(&mut self, range: Range<usize>, occupied: bool) {
+        let mut cursor = range.start;
+        let mut next = self.first.as_deref_mut();
+        while let Some(region) = next {
+            let bounds = region.bitmap.pfn_range();
+            if cursor < bounds.end {
+                assert!(cursor >= bounds.start, "Buddy block crosses a RAM hole");
+                let end = range.end.min(bounds.end);
+                for pfn in cursor..end {
+                    assert_eq!(region.bitmap.occupied(pfn), Some(!occupied));
+                }
+                region.bitmap.set_range(cursor..end, occupied);
+                cursor = end;
+                if cursor == range.end {
+                    return;
+                }
+            }
+            next = region.next.as_deref_mut();
         }
+        panic!("Buddy block outside managed RAM");
     }
 
     fn next(addr: usize) -> usize {
@@ -41,9 +70,9 @@ impl Buddy {
     }
 
     // Lists are address ordered; only list members may be interpreted as nodes.
-    fn insert(&mut self, order: usize, addr: usize) {
+    fn insert(head: &mut usize, addr: usize) {
         let mut prev = 0;
-        let mut current = self.heads[order];
+        let mut current = *head;
         while current != 0 && current < addr {
             prev = current;
             current = Self::next(current);
@@ -51,7 +80,7 @@ impl Buddy {
         assert_ne!(current, addr, "Block already free");
         Self::set_next(addr, current);
         if prev == 0 {
-            self.heads[order] = addr;
+            *head = addr;
         } else {
             Self::set_next(prev, addr);
         }
@@ -126,30 +155,14 @@ impl Buddy {
     }
 
     fn alloc(&mut self, order: usize) -> Option<PageNumber> {
-        if order > MAX_ORDER {
-            return None;
-        }
-        let found = (order..=MAX_ORDER)
-            .find(|&i| self.heads[i] != 0)
-            .or_else(|| {
-                self.compact();
-                (order..=MAX_ORDER).find(|&i| self.heads[i] != 0)
-            })?;
+        let found = (order..=MAX_ORDER).find(|&i| self.heads[i] != 0)?;
         let addr = self.heads[found];
-        let bitmap = self.bitmap.as_mut().expect("Buddy bitmap not initialized");
         let first = addr / PAGE_SIZE;
         let end = first.checked_add(1 << order).expect("Block PFN overflow");
-        for pfn in first..end {
-            assert_eq!(
-                bitmap.occupied(pfn),
-                Some(false),
-                "Allocating an occupied page"
-            );
-        }
-        bitmap.set_range(first..end, true);
+        self.set_block(first..end, true);
         self.heads[found] = Self::next(addr);
         for split in (order..found).rev() {
-            self.insert(split, addr + (PAGE_SIZE << split));
+            Self::insert(&mut self.heads[split], addr + (PAGE_SIZE << split));
         }
         self.free_pages -= 1 << order;
         Some(PageNumber::from_index(addr / PAGE_SIZE))
@@ -159,60 +172,115 @@ impl Buddy {
         assert!(order <= MAX_ORDER, "Invalid buddy order");
         let addr = usize::from(page);
         assert_eq!(addr & ((PAGE_SIZE << order) - 1), 0, "Unaligned block");
-        let bitmap = self.bitmap.as_mut().expect("Buddy bitmap not initialized");
         let first = page.index();
         let end = first.checked_add(1 << order).expect("Block PFN overflow");
-        for pfn in first..end {
-            assert_eq!(
-                bitmap.occupied(pfn),
-                Some(true),
-                "Freeing an unoccupied page"
-            );
-        }
-        bitmap.set_range(first..end, false);
+        self.set_block(first..end, false);
         self.free_pages += 1 << order;
-        self.insert(order, addr);
+        Self::insert(&mut self.heads[order], addr);
     }
 }
 
-impl PageManager {
+impl<'a> PageManager<'a> {
+    pub(super) const BITMAP_OFFSET: usize = core::mem::size_of::<Region<'a>>();
+
     pub const fn new() -> Self {
         Self {
-            state: Mutex::new(Buddy::new()),
+            state: Mutex::new(Buddy {
+                heads: [0; MAX_ORDER + 1],
+                free_pages: 0,
+                first: None,
+            }),
         }
     }
 
-    /// Only pages marked free may be overwritten with buddy list nodes. Boot
-    /// descriptors may still be read if all of their backing pages are reserved.
-    pub(super) unsafe fn initialize(&self, bitmap: FrameBitmap) {
-        let mut state = self.state.lock();
-        assert!(state.bitmap.is_none(), "Buddy already initialized");
-        assert_eq!(state.free_pages, 0);
+    /// Prepend a region during initialization, in descending physical order.
+    ///
+    /// # Safety
+    /// The page-aligned header, bitmap backing and free pages must be exclusive
+    /// to this allocator for `'a`. Header and bitmap pages must not be free.
+    pub(super) unsafe fn add_region(&mut self, storage: usize, bitmap: FrameBitmap) {
+        let buddy = self.state.get_mut();
+        if let Some(first) = &buddy.first {
+            assert!(bitmap.pfn_range().end <= first.bitmap.pfn_range().start);
+        }
         for pfn in bitmap.pfn_range().rev() {
             if bitmap.occupied(pfn) == Some(false) {
                 let addr = pfn * PAGE_SIZE;
                 assert_ne!(addr, 0, "Physical page zero must stay reserved");
-                Buddy::set_next(addr, state.heads[0]);
-                state.heads[0] = addr;
-                state.free_pages += 1;
+                Buddy::set_next(addr, buddy.heads[0]);
+                buddy.heads[0] = addr;
+                buddy.free_pages += 1;
             }
         }
-        assert_eq!(state.free_pages, bitmap.free_pages());
-        state.bitmap = Some(bitmap);
-        state.compact();
+        let header = storage as *mut Region<'a>;
+        unsafe {
+            header.write(Region {
+                next: buddy.first.take(),
+                bitmap,
+            });
+            buddy.first = Some(&mut *header);
+        }
+    }
+
+    pub(super) fn finish_init(&mut self) {
+        self.state.get_mut().compact();
+    }
+
+    /// Copy bounds so paging never holds the allocator lock while mapping.
+    pub(crate) fn next_pfn_range(&self, from: usize) -> Option<Range<usize>> {
+        let buddy = self.state.lock();
+        for region in buddy.regions() {
+            let range = region.bitmap.pfn_range();
+            if range.end > from {
+                return Some(range);
+            }
+        }
+        None
     }
 
     pub fn occupied(&self, pfn: usize) -> Option<bool> {
-        self.state
-            .lock()
-            .bitmap
-            .as_ref()
-            .expect("Buddy bitmap not initialized")
-            .occupied(pfn)
+        self.state.lock().occupied(pfn)
     }
 
     pub fn alloc(&self, order: usize) -> Option<PageNumber> {
-        self.state.lock().alloc(order)
+        if order > MAX_ORDER {
+            return None;
+        }
+        let mut buddy = self.state.lock();
+        if let Some(page) = buddy.alloc(order) {
+            return Some(page);
+        }
+        if buddy.free_pages >= 1 << order {
+            buddy.compact();
+            return buddy.alloc(order);
+        }
+        None
+    }
+
+    /// Return occupied pages in managed RAM as order-0 blocks.
+    ///
+    /// # Safety
+    /// Every occupied managed page in this range must belong to the finished
+    /// buffer. Occupancy alone cannot distinguish a buffer from a reservation.
+    pub(super) unsafe fn release_pages(&self, pages: Range<usize>) -> usize {
+        let mut buddy = self.state.lock();
+        let buddy = &mut *buddy;
+        let mut freed = 0;
+        let mut next = buddy.first.as_deref_mut();
+        while let Some(region) = next {
+            let managed = region.bitmap.pfn_range();
+            for pfn in pages.start.max(managed.start)..pages.end.min(managed.end) {
+                if region.bitmap.occupied(pfn) == Some(true) {
+                    assert_ne!(pfn, 0, "Cannot release physical page zero");
+                    region.bitmap.set_range(pfn..pfn + 1, false);
+                    Buddy::insert(&mut buddy.heads[0], pfn * PAGE_SIZE);
+                    freed += 1;
+                }
+            }
+            next = region.next.as_deref_mut();
+        }
+        buddy.free_pages += freed;
+        freed
     }
 
     /// The caller must return exactly one live allocation with its original order,
@@ -242,40 +310,36 @@ impl PageManager {
     }
 
     pub fn counts(&self) -> [usize; MAX_ORDER + 1] {
-        let state = self.state.lock();
+        let buddy = self.state.lock();
         let mut counts = [0; MAX_ORDER + 1];
+        let mut free_pages = 0;
         for (order, count) in counts.iter_mut().enumerate() {
-            let mut addr = state.heads[order];
+            let mut addr = buddy.heads[order];
             let mut previous = 0;
             while addr != 0 {
                 assert!(addr > previous, "Free list cycle or ordering error");
                 assert_eq!(addr & ((PAGE_SIZE << order) - 1), 0);
-                let bitmap = state.bitmap.as_ref().unwrap();
                 let first = addr / PAGE_SIZE;
-                let end = first.checked_add(1 << order).expect("Block PFN overflow");
-                for pfn in first..end {
+                for pfn in first..first + (1 << order) {
                     assert_eq!(
-                        bitmap.occupied(pfn),
+                        buddy.occupied(pfn),
                         Some(false),
                         "Occupied page in free list"
                     );
                 }
                 previous = addr;
                 *count += 1;
+                free_pages += 1 << order;
                 addr = Buddy::next(addr);
             }
         }
+        assert_eq!(free_pages, buddy.free_pages);
         assert_eq!(
-            counts
-                .iter()
-                .enumerate()
-                .map(|(o, n)| n << o)
-                .sum::<usize>(),
-            state.free_pages
-        );
-        assert_eq!(
-            state.bitmap.as_ref().unwrap().free_pages(),
-            state.free_pages
+            free_pages,
+            buddy
+                .regions()
+                .map(|r| r.bitmap.free_pages())
+                .sum::<usize>()
         );
         counts
     }

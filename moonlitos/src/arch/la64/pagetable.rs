@@ -7,7 +7,8 @@
 //! <https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html>.
 
 use crate::mm::pagetable::{
-    MapFlags, PageTableEntry, PagingError, PagingFormat, PagingResult, PhysAddr, VirtAddr,
+    FlushRequest, MapFlags, PageTableEntry, PagingError, PagingFormat, PagingResult, PhysAddr,
+    VirtAddr,
 };
 
 pub struct Format;
@@ -18,6 +19,10 @@ unsafe impl PagingFormat for Format {
     type Entry = Entry;
     const VA_BITS: usize = 48;
     const PA_BITS: usize = 48;
+
+    fn flush_local(request: FlushRequest) {
+        super::mmu::flush(request);
+    }
 
     fn vaddr_valid(addr: VirtAddr) -> bool {
         let upper = (addr.as_usize() as isize) >> (Self::VA_BITS - 1);

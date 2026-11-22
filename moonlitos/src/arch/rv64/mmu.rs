@@ -1,34 +1,8 @@
 //! Local-hart MMU register operations, separate from inactive table editing.
 
 use core::arch::asm;
-use core::ops::Range;
 
-use crate::mm::{
-    PAGE_SIZE,
-    pagetable::{FlushRequest, KernelPageTable, MapFlags, PagingResult, PhysAddr, VirtAddr},
-};
-
-/// Build the boot kernel root from its image and all ordinary RAM ranges.
-/// The first range is the kernel image; subsequent ranges cover the remaining
-/// full RAM pages, including reserved and pre-allocator RAM. Devices are not mapped.
-///
-/// # Safety
-/// The ranges must describe accessible, page-aligned, non-overlapping RAM, with
-/// the first covering the live kernel image. This must run before activating
-/// the returned address space.
-pub unsafe fn init_kernel_table(ram: &[Range<usize>]) -> PagingResult<KernelPageTable> {
-    let mut table = KernelPageTable::new()?;
-    let rw = MapFlags::READ | MapFlags::WRITE;
-    for (index, range) in ram.iter().enumerate() {
-        // Linker sections can share pages; keep the kernel image RWX for now.
-        let flags = if index == 0 { rw | MapFlags::EXEC } else { rw };
-        for address in range.clone().step_by(PAGE_SIZE) {
-            table.map(VirtAddr::new(address), PhysAddr::new(address), flags)?;
-        }
-        log::info!("Kernel identity RAM [{:#x}, {:#x})", range.start, range.end);
-    }
-    Ok(table)
-}
+use crate::mm::pagetable::{FlushRequest, PhysAddr};
 
 /// Permanently enable this hart's Sv48 identity address space with ASID zero.
 /// Supervisor interrupts remain masked; no test-specific trap entry is installed.

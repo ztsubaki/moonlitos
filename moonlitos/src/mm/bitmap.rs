@@ -1,7 +1,6 @@
 use core::ops::Range;
 
-/// One bit per physical page: 1 = occupied, 0 = free. Address-space holes
-/// stay occupied. Only the backing bytes live outside kernel static storage.
+/// One bit per complete page in one RAM region: 1 = occupied, 0 = free.
 pub(super) struct FrameBitmap {
     first_pfn: usize,
     page_count: usize,

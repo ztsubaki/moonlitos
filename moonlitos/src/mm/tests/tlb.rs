@@ -1,8 +1,8 @@
 //! Shared translation/remapping checks, entered only after kernel paging is live.
 
 use crate::arch::mmu;
-use crate::mm::pagetable::{KernelPageTable, MapFlags, PagingError, PhysAddr, VirtAddr};
-use crate::mm::{PAGE_MGR, kernel::KERNEL_SPACE};
+use crate::mm::pagetable::{MapFlags, PagingError, PhysAddr, VirtAddr};
+use crate::mm::{KernelPageTable, PAGE_MGR, kernel::KERNEL_SPACE};
 
 // VSEG=0xf cannot hit LA64's VSEG=0 DMW; this is also a canonical Sv48 VA.
 const ALIAS: VirtAddr = VirtAddr::new(0xffff_8000_0010_0000);

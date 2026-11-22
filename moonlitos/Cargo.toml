@@ -5,9 +5,12 @@ edition = "2024"
 
 [dependencies]
 fdt-raw = "0.3.0"
+hadris-cpio = { version = "2.5.0", default-features = false, features = ["read", "alloc", "sync"] }
+hadris-io = { version = "2.5.0", default-features = false, features = ["alloc", "sync"] }
 log = "0.4"
 spin = "0.9"
 talc = { version = "5.1.1", default-features = false }
+uefi-raw = { version = "0.17.0", default-features = false }
 
 [target.'cfg(target_arch = "riscv64")'.dependencies]
 sbi-rt = "0.0.3"

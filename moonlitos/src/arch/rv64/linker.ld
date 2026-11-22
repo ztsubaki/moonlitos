@@ -11,7 +11,9 @@ SECTIONS
         *(.text .text.*)
     }
     etext = .;
-    
+
+    /* Do not share the last executable page with non-code sections. */
+    . = ALIGN(4K);
     srodata = .;
     .rodata : {
         *(.rodata .rodata.*)
@@ -34,6 +36,10 @@ SECTIONS
         KEEP(*(.bss.stack))
         estack = .;
         *(.bss .bss.*)
+
+        . = ALIGN(4K);
+        BOOT_MEMORY_START = .;
+        . += 4K;
     }
     ebss = .;
     . = ALIGN(4K);

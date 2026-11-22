@@ -4,3 +4,4 @@ moonlitos-rv64.elf
 moonlitos-debug-rv64.elf
 moonlitos-la64.elf
 moonlitos-debug-la64.elf
+initramfs.cpio

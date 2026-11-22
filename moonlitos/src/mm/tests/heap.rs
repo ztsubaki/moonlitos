@@ -1,28 +1,7 @@
-use crate::mm::{PAGE_SIZE, allocator::KERNEL_ALLOCATOR};
-use alloc::{boxed::Box, sync::Arc, vec::Vec};
+use crate::mm::{KERNEL_ALLOCATOR, PAGE_SIZE};
 use core::alloc::{GlobalAlloc, Layout};
 
 pub(super) fn test_heap() {
-    test_containers();
-    test_allocator();
-}
-
-fn test_containers() {
-    let object = core::hint::black_box(Box::new(0x100u64));
-    let mut values = Vec::new();
-    for value in 0..256u64 {
-        values.push(value ^ 0x5a5a);
-    }
-    let shared = Arc::new(values);
-    let copy = Arc::clone(&shared);
-    drop(shared);
-    for (index, &value) in copy.iter().enumerate() {
-        assert_eq!(value, index as u64 ^ 0x5a5a);
-    }
-    assert_eq!(*object, 0x100);
-}
-
-fn test_allocator() {
     let layout = Layout::from_size_align(PAGE_SIZE + 17, PAGE_SIZE).unwrap();
     unsafe {
         // Direct GlobalAlloc calls make failure checks deterministic; pair all

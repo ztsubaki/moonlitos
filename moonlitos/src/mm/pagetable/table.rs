@@ -249,7 +249,7 @@ impl<F: PagingFormat, H: PageTableMemory> PageTable<F, H> {
             });
         // Current paging is single-core. Invalidate leaf translations and cached
         // walks synchronously before any detached frame can be reused.
-        crate::arch::mmu::flush(self.take_flush());
+        F::flush_local(self.take_flush());
         for depth in first_detached..=path.depth {
             unsafe {
                 H::free_frame(path.frames[depth].unwrap());

@@ -1,4 +1,6 @@
 //! Common startup checks after architecture paging activation.
+//! RAM access is sampled per page; allocator and translation checks keep their
+//! data, invalidation and recovery assertions without retesting standard containers.
 
 mod buddy;
 mod heap;

@@ -9,24 +9,9 @@
 //! See also LoongArch Vol. 1, §§4.2.5, 5.2/5.4/6.3 and 7.4/7.5.
 
 use core::arch::{asm, global_asm};
-use core::ops::Range;
 use core::ptr::addr_of;
 
-use crate::mm::pagetable::{FlushRequest, KernelPageTable, PagingResult, PhysAddr};
-
-/// Return an empty root; low addresses are provided by the PLV0-only DMW0.
-///
-/// # Safety
-/// Requires exclusive PLV0 MMU ownership in direct-address mode, before paging
-/// activation. Kernel, RAM and device addresses must lie in VSEG zero.
-pub unsafe fn init_kernel_table(_ram: &[Range<usize>]) -> PagingResult<KernelPageTable> {
-    let table = KernelPageTable::new()?;
-    unsafe {
-        configure_direct_window();
-    }
-    log::info!("Kernel empty root with DMW0: VSEG=0, PLV0 only, strongly ordered uncached");
-    Ok(table)
-}
+use crate::mm::pagetable::{FlushRequest, PhysAddr};
 
 /// Point both virtual-address halves at the supplied root on this core.
 ///
@@ -158,14 +143,15 @@ __moonlit_la_mmu_refill:
 /// The caller must exclusively own this core's MMU state and supply a live,
 /// 4 KiB-aligned physical root below 2^48. The root and every table frame must
 /// remain live permanently. Kernel code, stack, exception handlers, devices and
-/// all allocator RAM must lie in VSEG zero. `init_kernel_table` must have
-/// configured the PLV0-only DMW0 before activation.
+/// all allocator RAM must lie in VSEG zero.
 pub unsafe fn enable(root: PhysAddr) {
     unsafe {
-        // Stop translating before changing roots; preserve the prepared DMW0.
+        // Stop translating before changing roots and direct windows.
         // PLV0, IE=0 and WE=0 also keep activation and refill non-preemptible.
         let crmd = read_csr::<0>();
         write_csr::<0>((crmd & !0x21f) | 8);
+        configure_direct_window();
+        log::info!("Kernel DMW0: VSEG=0, PLV0 only, strongly ordered uncached");
         write_csr::<0x4>(0); // ECFG.VS=0; all IRQ sources masked
         write_csr::<0x88>(addr_of!(__moonlit_la_mmu_refill) as usize);
         write_csr::<0x1c>(PWCL);
