@@ -1,9 +1,9 @@
 //! Software checks use inactive four-level tables while the kernel root remains active.
 
-use crate::mm::pagetable::{
-    FlushRequest, LEVELS, MapFlags, Mapping, PagingError, PhysAddr, VirtAddr,
+use crate::{
+    mm::{KernelPageTable, PAGE_MGR, PAGE_SIZE, PageNumber},
+    paging::{FlushRequest, LEVELS, MapFlags, Mapping, PagingError, PhysAddr, VirtAddr},
 };
-use crate::mm::{KernelPageTable, PAGE_MGR, PAGE_SIZE, PageNumber};
 
 const RW: MapFlags = MapFlags(MapFlags::READ.0 | MapFlags::WRITE.0);
 

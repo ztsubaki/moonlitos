@@ -7,11 +7,16 @@ use super::{
 };
 
 const FRAME_SIZE: usize = 1 << PAGE_SHIFT;
+const SLOT_LEVEL: usize = LEVELS - 2;
+const SLOT_SIZE: usize = 1 << (PAGE_SHIFT + INDEX_BITS * SLOT_LEVEL);
 
 /// Owns a four-level root and its paging frames, but never mapped data frames.
 pub struct PageTable<F: PagingFormat, H: PageTableMemory> {
     root: PhysAddr,
     flush: FlushRequest,
+    // Process roots own the root, the copied directory above this slot, and
+    // only the subtree under the slot. All other entries borrow kernel tables.
+    private_slot: Option<VirtAddr>,
     format: PhantomData<(F, H)>,
 }
 
@@ -31,8 +36,49 @@ impl<F: PagingFormat, H: PageTableMemory> PageTable<F, H> {
         Ok(Self {
             root,
             flush: FlushRequest::None,
+            private_slot: None,
             format: PhantomData,
         })
+    }
+
+    /// Share kernel mappings, reserving one empty, aligned 1 GiB slot for
+    /// private mappings. Only the root and the directory containing the slot
+    /// need copying; all other kernel paging frames remain shared.
+    ///
+    /// # Safety
+    /// `kernel` must outlive the new table and its mappings must remain stable
+    /// while the new table exists. It must contain only supervisor mappings.
+    pub(crate) unsafe fn with_shared_kernel(kernel: &Self, slot: VirtAddr) -> PagingResult<Self> {
+        kernel.validate_address(slot)?;
+        if kernel.private_slot.is_some() || slot.as_usize() & (SLOT_SIZE - 1) != 0 {
+            return Err(PagingError::InvalidAddress);
+        }
+        let root_index = Self::index(slot, LEVELS - 1);
+        let parent = Self::read_entry(kernel.root, root_index);
+        if parent.is_present(LEVELS - 1) {
+            if parent.is_leaf(LEVELS - 1) || !Self::valid_frame(parent.paddr()) {
+                return Err(PagingError::InvalidEntry);
+            }
+            let entry = Self::read_entry(parent.paddr(), Self::index(slot, SLOT_LEVEL));
+            if entry.is_present(SLOT_LEVEL) {
+                return Err(PagingError::AlreadyMapped);
+            }
+        }
+
+        let mut table = Self::new()?;
+        let directory = Self::allocate_frame()?;
+        if parent.is_present(LEVELS - 1) {
+            unsafe {
+                H::frame_ptr(parent.paddr())
+                    .copy_to_nonoverlapping(H::frame_ptr(directory), FRAME_SIZE);
+            }
+        }
+        unsafe {
+            H::frame_ptr(kernel.root).copy_to_nonoverlapping(H::frame_ptr(table.root), FRAME_SIZE);
+        }
+        Self::write_entry(table.root, root_index, F::Entry::new_table(directory));
+        table.private_slot = Some(slot);
+        Ok(table)
     }
 
     fn validate_geometry() -> PagingResult<()> {
@@ -73,6 +119,11 @@ impl<F: PagingFormat, H: PageTableMemory> PageTable<F, H> {
 
     fn validate_write(&self, addr: VirtAddr) -> PagingResult<()> {
         self.validate_address(addr)?;
+        if let Some(slot) = self.private_slot
+            && addr.as_usize() & !(SLOT_SIZE - 1) != slot.as_usize()
+        {
+            return Err(PagingError::InvalidAddress);
+        }
         if addr.as_usize() & (FRAME_SIZE - 1) != 0 {
             return Err(PagingError::Unaligned);
         }
@@ -227,7 +278,10 @@ impl<F: PagingFormat, H: PageTableMemory> PageTable<F, H> {
         );
         // Walk upward only while each child table is empty; retain the root.
         let mut first_detached = path.depth + 1;
-        for depth in (1..=path.depth).rev() {
+        // A process owns the copied directory but must keep it in place;
+        // it may still contain borrowed mappings outside the private slot.
+        let first_owned_child = if self.private_slot.is_some() { 2 } else { 1 };
+        for depth in (first_owned_child..=path.depth).rev() {
             let frame = path.frames[depth].unwrap();
             let level = LEVELS - 1 - depth;
             if (0..TABLE_ENTRIES).any(|index| Self::read_entry(frame, index).is_present(level)) {
@@ -299,31 +353,51 @@ impl<F: PagingFormat, H: PageTableMemory> PageTable<F, H> {
             return;
         }
         for index in 0..TABLE_ENTRIES {
-            let entry = Self::read_entry(frame, index);
-            // Leaf interpretation is level-dependent: in particular, a large
-            // data mapping must never be traversed or returned to the allocator.
-            if entry.is_present(level) && !entry.is_leaf(level) {
-                let child = entry.paddr();
-                if Self::valid_frame(child) {
-                    Self::release_children(child, level - 1);
-                    // SAFETY: this non-leaf entry owns a child paging frame.
-                    unsafe { H::free_frame(child) };
-                }
+            Self::release_entry(Self::read_entry(frame, index), level);
+        }
+    }
+
+    fn release_entry(entry: F::Entry, level: usize) {
+        // Leaf interpretation is level-dependent: never traverse data mappings.
+        if level != 0 && entry.is_present(level) && !entry.is_leaf(level) {
+            let child = entry.paddr();
+            if Self::valid_frame(child) {
+                Self::release_children(child, level - 1);
+                unsafe { H::free_frame(child) };
             }
         }
     }
 
-    /// Clear an inactive table, retaining its root and all mapped data frames.
+    fn private_directory(&self, slot: VirtAddr) -> PhysAddr {
+        Self::read_entry(self.root, Self::index(slot, LEVELS - 1)).paddr()
+    }
+
+    /// Clear owned mappings in an inactive table, retaining its root, shared
+    /// mappings and any data frames.
     pub fn zero(&mut self) {
-        Self::release_children(self.root, LEVELS - 1);
-        // SAFETY: the root remains exclusively owned and allocated.
-        unsafe { H::frame_ptr(self.root).write_bytes(0, FRAME_SIZE) };
+        if let Some(slot) = self.private_slot {
+            let directory = self.private_directory(slot);
+            let index = Self::index(slot, SLOT_LEVEL);
+            Self::release_entry(Self::read_entry(directory, index), SLOT_LEVEL);
+            Self::write_entry(directory, index, Self::empty_entry());
+        } else {
+            Self::release_children(self.root, LEVELS - 1);
+            unsafe { H::frame_ptr(self.root).write_bytes(0, FRAME_SIZE) };
+        }
         self.flush.merge(FlushRequest::All);
     }
 
     fn release(&mut self) {
-        Self::release_children(self.root, LEVELS - 1);
-        // SAFETY: every descendant paging frame has been released.
+        if let Some(slot) = self.private_slot {
+            let directory = self.private_directory(slot);
+            Self::release_entry(
+                Self::read_entry(directory, Self::index(slot, SLOT_LEVEL)),
+                SLOT_LEVEL,
+            );
+            unsafe { H::free_frame(directory) };
+        } else {
+            Self::release_children(self.root, LEVELS - 1);
+        }
         unsafe { H::free_frame(self.root) };
     }
 }

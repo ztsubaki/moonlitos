@@ -2,10 +2,9 @@
 
 use super::KernelPageTable;
 #[cfg(target_arch = "riscv64")]
-use super::{
-    PAGE_MGR, PAGE_SIZE,
-    pagetable::{MapFlags, PagingResult, PhysAddr, VirtAddr},
-};
+use super::{PAGE_MGR, PAGE_SIZE};
+#[cfg(target_arch = "riscv64")]
+use crate::paging::{MapFlags, PagingResult, PhysAddr, VirtAddr};
 use crate::{arch::mmu, utils::KernelGlobal};
 
 pub(super) struct KernelSpace {

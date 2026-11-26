@@ -1,6 +1,7 @@
 //! Boot-time checks of file I/O, node lifetime and directory boundaries.
 //! Private filesystems leave the system registry untouched.
 
+use super::path::{self, Target};
 use super::{
     file::{File, SeekFrom},
     fs::{Error, FileSystem, NodeKind, ramfs::RamFs},
@@ -9,6 +10,7 @@ use super::{
 pub(crate) fn run() {
     test_files();
     test_directories();
+    test_symlinks();
     log::info!("VFS suite PASS");
 }
 
@@ -59,7 +61,7 @@ fn test_files() {
     assert_eq!(file.offset(), usize::MAX);
 
     // Unlink and name reuse must not invalidate or alias an already open file.
-    root.unlink("data").unwrap();
+    root.unlink("data", NodeKind::File).unwrap();
     assert_eq!(root.lookup("data").err(), Some(Error::NotFound));
     let mut replacement = File::new(root.create("data", NodeKind::File).unwrap()).unwrap();
     replacement.write(b"new").unwrap();
@@ -82,13 +84,16 @@ fn test_directories() {
         directory.create("file", NodeKind::Directory).err(),
         Some(Error::AlreadyExists)
     );
-    assert_eq!(root.unlink("a"), Err(Error::DirectoryNotEmpty));
+    assert_eq!(
+        root.unlink("a", NodeKind::Directory),
+        Err(Error::DirectoryNotEmpty)
+    );
     let entries = directory.read_dir().unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].name, "file");
     assert_eq!(entries[0].kind, NodeKind::File);
-    directory.unlink("file").unwrap();
-    root.unlink("a").unwrap();
+    directory.unlink("file", NodeKind::File).unwrap();
+    root.unlink("a", NodeKind::Directory).unwrap();
     assert_eq!(root.lookup("a").err(), Some(Error::NotFound));
     for name in ["", ".", "..", "a/b", "bad\0name"] {
         assert_eq!(
@@ -97,4 +102,82 @@ fn test_directories() {
         );
     }
     assert_eq!(root.write_at(0, b""), Err(Error::IsDirectory));
+}
+
+fn test_symlinks() {
+    let root = RamFs::new().root();
+    let parent = root.create("tree", NodeKind::Directory).unwrap();
+    let dir = parent.create("葉", NodeKind::Directory).unwrap();
+    let file = dir.create_with_mode("file", NodeKind::File, 0o750).unwrap();
+    let rel = parent.symlink("relative", "葉").unwrap();
+    let abs = root.symlink("absolute", "/tree/relative").unwrap();
+    root.symlink("nested", "absolute/../relative").unwrap();
+    let follow =
+        |path: &str| path::resolve_follow(&root, &root, path).and_then(|entry| entry.lookup());
+    assert_eq!(follow("nested/file").unwrap().ino(), file.ino());
+    assert_eq!(follow("absolute/").unwrap().ino(), dir.ino());
+    assert_eq!(follow("/../absolute").unwrap().ino(), dir.ino());
+    assert_eq!(follow("absolute/file/").err(), Some(Error::NotDirectory));
+    assert_eq!(follow("absolute/file/..").err(), Some(Error::NotDirectory));
+    assert_eq!(
+        path::getcwd(&root, &follow("absolute").unwrap()).unwrap(),
+        "/tree/葉"
+    );
+    assert_eq!(path::getcwd(&root, &root).unwrap(), "/");
+    assert_eq!(file.metadata().mode, 0o100750);
+    assert_eq!(rel.metadata().size, "葉".len());
+    assert_eq!(rel.metadata().mode, 0o120777);
+    assert_eq!(
+        path::resolve(&root, &root, "absolute")
+            .unwrap()
+            .lookup()
+            .unwrap()
+            .ino(),
+        abs.ino()
+    );
+
+    root.symlink("dangling", "tree/missing").unwrap();
+    let Target::Entry {
+        parent: resolved,
+        name,
+        trailing_slash: false,
+    } = path::resolve_follow(&root, &root, "dangling").unwrap()
+    else {
+        panic!("expected missing final entry")
+    };
+    assert_eq!(resolved.ino(), parent.ino());
+    assert_eq!(name, "missing");
+    assert_eq!(follow("dangling").err(), Some(Error::NotFound));
+    root.symlink("cycle", "/cycle").unwrap();
+    assert_eq!(follow("cycle/x").err(), Some(Error::SymlinkLoop));
+    root.symlink("stay", ".").unwrap();
+    assert_eq!(follow(&"stay/".repeat(40)).unwrap().ino(), root.ino());
+    assert_eq!(follow(&"stay/".repeat(41)).err(), Some(Error::SymlinkLoop));
+
+    let Target::Entry {
+        parent: unlink_parent,
+        name,
+        ..
+    } = path::resolve(&root, &root, "tree/relative").unwrap()
+    else {
+        panic!("expected raw link name")
+    };
+    assert_eq!(
+        unlink_parent.unlink(&name, NodeKind::Directory),
+        Err(Error::NotDirectory)
+    );
+    unlink_parent.unlink(&name, NodeKind::File).unwrap();
+    assert_eq!(rel.metadata().nlink, 0);
+    assert_eq!(rel.read_link(), Ok("葉"));
+    assert_eq!(dir.lookup("file").unwrap().ino(), file.ino());
+    dir.unlink("file", NodeKind::File).unwrap();
+    parent.unlink("葉", NodeKind::Directory).unwrap();
+    assert_eq!(dir.metadata().nlink, 0);
+    assert_eq!(
+        dir.create("orphan", NodeKind::File).err(),
+        Some(Error::NotFound)
+    );
+    let replacement = parent.create("葉", NodeKind::Directory).unwrap();
+    assert_ne!(replacement.ino(), dir.ino());
+    assert_eq!(path::getcwd(&root, &dir), Err(Error::NotFound));
 }

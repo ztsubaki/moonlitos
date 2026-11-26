@@ -10,6 +10,7 @@
 //! leave their bitmap bits and bytes unchanged.
 
 pub(crate) mod boot;
+pub(crate) mod clock;
 pub mod device;
 mod discovery;
 pub(crate) mod drivers;
@@ -20,6 +21,7 @@ use log::{info, warn};
 
 pub(crate) use discovery::init;
 pub use fw::console_putchar;
+pub(crate) use fw::console_read;
 
 pub(crate) fn run_tests() {
     boot::run_tests();

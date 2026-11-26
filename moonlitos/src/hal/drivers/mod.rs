@@ -1,9 +1,12 @@
 //! Static match/probe callbacks. Devices probe the first matching driver once;
 //! a failed probe is terminal. Completed filesystems transfer directly to VFS.
 
-use log::info;
+use log::{error, info};
 
-use super::{device::Device, firmware};
+use super::{
+    device::{Device, DeviceState},
+    firmware,
+};
 
 mod initramfs;
 
@@ -55,7 +58,43 @@ pub(crate) struct Driver {
     pub probe: fn(&mut Device) -> Result<()>,
 }
 
-pub(super) static DRIVERS: &[Driver] = &[initramfs::DRIVER];
+static DRIVERS: &[Driver] = &[initramfs::DRIVER];
+
+/// Bind the first matching static driver, then probe it exactly once.
+/// A failed probe retains its binding and never falls through to another
+/// driver. Unmatched devices remain unbound; initialized devices are inert.
+pub(super) fn initialize(device: &mut Device) -> Result<()> {
+    match device.state() {
+        DeviceState::Inited(_) => return Ok(()),
+        DeviceState::Failed(driver) => return Err(DriverError::PreviouslyFailed(driver)),
+        DeviceState::Unbound => {}
+    }
+
+    for driver in DRIVERS {
+        if !(driver.match_device)(device) {
+            continue;
+        }
+        info!("Driver {}: probing device {}", driver.name, device.name());
+        return match (driver.probe)(device) {
+            Ok(()) => {
+                device.set_state(DeviceState::Inited(driver.name));
+                info!("Driver {}: device {} Inited", driver.name, device.name());
+                Ok(())
+            }
+            Err(error) => {
+                device.set_state(DeviceState::Failed(driver.name));
+                error!(
+                    "Driver {}: device {} Failed: {}",
+                    driver.name,
+                    device.name(),
+                    error
+                );
+                Err(error)
+            }
+        };
+    }
+    Ok(())
+}
 
 /// Check archive import policy without probing synthetic boot devices.
 pub(crate) fn run_tests() {

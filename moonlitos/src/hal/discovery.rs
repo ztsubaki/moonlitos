@@ -9,6 +9,7 @@ use log::{info, warn};
 use super::{
     boot::FirmwareTables,
     device::{DEVICES, Device, DeviceSource, DeviceTable},
+    drivers,
     firmware::{self, Error, INITRD_GUID, LinuxInitrd, Result},
 };
 
@@ -49,7 +50,7 @@ fn overlaps(left: &Range<usize>, right: &Range<usize>) -> bool {
 pub(crate) fn init(tables: FirmwareTables) {
     let mut devices = discover(tables).expect("Invalid post-MM firmware discovery");
     for device in devices.iter_mut() {
-        if let Err(error) = device.initialize() {
+        if let Err(error) = drivers::initialize(device) {
             warn!("Device {} remains uninitialized: {}", device.name(), error);
         }
     }

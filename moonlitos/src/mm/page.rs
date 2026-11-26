@@ -309,6 +309,15 @@ impl<'a> PageManager<'a> {
         self.state.lock().free_pages
     }
 
+    pub(super) fn page_counts(&self) -> (usize, usize) {
+        let buddy = self.state.lock();
+        let total = buddy
+            .regions()
+            .map(|region| region.bitmap.pfn_range().len())
+            .sum();
+        (total, buddy.free_pages)
+    }
+
     pub fn counts(&self) -> [usize; MAX_ORDER + 1] {
         let buddy = self.state.lock();
         let mut counts = [0; MAX_ORDER + 1];

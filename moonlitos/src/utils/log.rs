@@ -1,17 +1,16 @@
-use crate::hal;
 use core::fmt::{self, Write};
 use log::{Level, Metadata, Record, debug, error, info, trace, warn};
+use spin::Once;
 
-struct LogWriter;
+struct LogWriter(fn(&[u8]));
 struct OsLogger;
 
 static LOGGER: OsLogger = OsLogger;
+static CONSOLE_WRITE: Once<fn(&[u8])> = Once::new();
 
 impl fmt::Write for LogWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        for byte in s.as_bytes() {
-            hal::console_putchar(*byte);
-        }
+        (self.0)(s.as_bytes());
         Ok(())
     }
 }
@@ -71,7 +70,8 @@ impl log::Log for OsLogger {
     fn flush(&self) {}
 }
 
-pub fn init_logger() {
+pub fn init_logger(write: fn(&[u8])) {
+    CONSOLE_WRITE.call_once(|| write);
     log::set_logger(&LOGGER).unwrap();
     log::set_max_level(log::LevelFilter::Trace);
     print!(
@@ -91,6 +91,6 @@ pub fn init_logger() {
 }
 
 pub fn _print(args: fmt::Arguments) {
-    let mut log_writer = LogWriter;
+    let mut log_writer = LogWriter(*CONSOLE_WRITE.get().expect("logger not initialized"));
     let _ = log_writer.write_fmt(args);
 }

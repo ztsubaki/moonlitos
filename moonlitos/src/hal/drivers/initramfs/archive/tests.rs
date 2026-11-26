@@ -2,7 +2,10 @@
 //! Header field decoding and individual library errors belong to hadris-cpio.
 
 use super::{InitramfsError, unpack};
-use crate::vfs::fs::{Error as FsError, FileSystem, ramfs::RamFs};
+use crate::vfs::{
+    fs::{Error as FsError, FileSystem, NodeKind, ramfs::RamFs},
+    path,
+};
 use alloc::{vec, vec::Vec};
 use hadris_cpio::sync::{CpioMagic, HEADER_SIZE, RawNewcHeader};
 
@@ -103,7 +106,9 @@ pub(crate) fn run_tests() {
         .unwrap()
         .lookup("config")
         .unwrap();
+    assert_eq!(file.metadata().mtime, Some(0));
     file.write_at(3, b"!").unwrap();
+    assert_eq!(file.metadata().mtime, None);
     expect_file(&filesystem, &["etc", "config"], b"new!");
 
     let valid = archive_with(b"file", 0o100644, b"payload");
@@ -148,9 +153,46 @@ pub(crate) fn run_tests() {
     assert!(unpack(&missing_trailer).is_err());
     assert!(unpack(&[]).is_err());
 
+    for target in [b"".as_slice(), b"bad\0path", b"\xff"] {
+        assert!(matches!(
+            unpack(&archive_with(b"link", 0o120777, target)),
+            Err(InitramfsError::InvalidSymlinkTarget)
+        ));
+    }
+    let mut links = Vec::new();
+    append_entry(&mut links, b"dir/link", 0o120777, b"/bin/tool");
+    append_entry(&mut links, b"bin/tool", 0o100751, b"binary");
+    links[22..30].copy_from_slice(b"0000007b");
+    links[30..38].copy_from_slice(b"000001c8");
+    links[46..54].copy_from_slice(b"6553f107");
+    finish(&mut links);
+    let filesystem = unpack(&links).unwrap();
+    links.fill(0xff);
+    let root = filesystem.root();
+    let link = root.lookup("dir").unwrap().lookup("link").unwrap();
+    assert_eq!(link.read_link(), Ok("/bin/tool"));
+    let metadata = link.metadata();
+    assert_eq!(metadata.kind, NodeKind::Symlink);
+    assert_eq!(metadata.mode, 0o120777);
+    assert_eq!(metadata.size, 9);
+    assert_eq!(
+        (metadata.uid, metadata.gid, metadata.mtime),
+        (123, 456, Some(1_700_000_007))
+    );
+    let file = path::resolve_follow(&root, &root, "/dir/link")
+        .unwrap()
+        .lookup()
+        .unwrap();
+    assert_eq!(file.metadata().mode, 0o100751);
+    assert_eq!(file.metadata().size, 6);
+
+    let mut collision = Vec::new();
+    append_entry(&mut collision, b"link", 0o120777, b"/elsewhere");
+    append_entry(&mut collision, b"link/file", 0o100644, b"bad");
+    finish(&mut collision);
     assert!(matches!(
-        unpack(&archive_with(b"link", 0o120777, &[])),
-        Err(InitramfsError::Unsupported { .. })
+        unpack(&collision),
+        Err(InitramfsError::Filesystem(FsError::NotDirectory))
     ));
     let mut hardlink = Vec::new();
     append_record(

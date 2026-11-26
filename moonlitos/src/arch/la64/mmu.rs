@@ -11,7 +11,7 @@
 use core::arch::{asm, global_asm};
 use core::ptr::addr_of;
 
-use crate::mm::pagetable::{FlushRequest, PhysAddr};
+use crate::paging::{FlushRequest, PhysAddr};
 
 /// Point both virtual-address halves at the supplied root on this core.
 ///
@@ -173,7 +173,6 @@ pub unsafe fn enable(root: PhysAddr) {
 pub fn is_enabled(root: PhysAddr) -> bool {
     unsafe {
         read_csr::<0>() & 0x3ff == 0x10 | (1 << 5) | (1 << 7)
-            && read_csr::<0x4>() == 0
             && read_csr::<0x88>() == addr_of!(__moonlit_la_mmu_refill) as usize
             && read_csr::<0x18>() & 0x3ff == 0
             && read_csr::<0x19>() == root.as_usize()

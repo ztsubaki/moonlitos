@@ -45,7 +45,8 @@ impl MapFlags {
     pub const WRITE: Self = Self(1 << 1);
     pub const EXEC: Self = Self(1 << 2);
     pub const USER: Self = Self(1 << 3);
-    /// Uncached/device memory. Backends must reject this if unsupported.
+    /// Uncached/device memory. Only the LoongArch backend supports this flag.
+    #[cfg(target_arch = "loongarch64")]
     pub const DEVICE: Self = Self(1 << 4);
     pub const fn bits(self) -> u64 {
         self.0

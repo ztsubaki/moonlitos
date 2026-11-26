@@ -15,6 +15,7 @@ pub(crate) fn run() {
     run_case("Heap tests", heap::test_heap);
     run_case("Software page-table tests", pagetable::test_pagetable);
     run_case("Hardware page-table/TLB tests", tlb::test_tlb);
+    run_case("Process address-space tests", super::user::test_isolation);
     crate::mm::PAGE_MGR.get().counts();
     log::info!("Memory suite PASS (kernel paging remains enabled)");
 }

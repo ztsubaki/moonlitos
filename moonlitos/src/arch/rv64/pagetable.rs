@@ -1,10 +1,10 @@
-//! Sv48 geometry and entry encoding; traversal and ownership live in `mm`.
+//! Sv48 geometry and entry encoding; traversal and ownership live in `paging`.
 //!
 //! RISC-V Privileged Architecture, Supervisor ISA §§11.1.3–11.1.5:
 //! <https://docs.riscv.org/reference/isa/v20260120/priv/supervisor.html#sv48>.
 //! The baseline format does not assume Svpbmt, Svnapot, or hardware A/D updates.
 
-use crate::mm::pagetable::{
+use crate::paging::{
     FlushRequest, MapFlags, PageTableEntry, PagingError, PagingFormat, PagingResult, PhysAddr,
     VirtAddr,
 };

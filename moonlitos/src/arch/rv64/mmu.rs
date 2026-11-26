@@ -2,7 +2,7 @@
 
 use core::arch::asm;
 
-use crate::mm::pagetable::{FlushRequest, PhysAddr};
+use crate::paging::{FlushRequest, PhysAddr};
 
 /// Permanently enable this hart's Sv48 identity address space with ASID zero.
 /// Supervisor interrupts remain masked; no test-specific trap entry is installed.

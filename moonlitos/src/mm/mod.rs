@@ -2,20 +2,28 @@ mod allocator;
 mod bitmap;
 pub(crate) mod kernel;
 mod page;
-pub mod pagetable;
 pub(crate) mod tests;
+pub(crate) mod user;
 
-use crate::utils::KernelGlobal;
+use crate::{
+    paging::{PageTable, PageTableMemory, PhysAddr},
+    utils::KernelGlobal,
+};
 use core::{
     alloc::{GlobalAlloc, Layout},
     ops::{Add, Sub},
     ptr,
 };
 use log::info;
-use pagetable::{PageTable, PageTableMemory, PhysAddr};
 
 pub const PAGE_SIZE: usize = 4096;
 static PAGE_MGR: KernelGlobal<page::PageManager<'static>> = KernelGlobal::new();
+
+/// Total managed physical RAM and currently free buddy RAM, in bytes.
+pub(crate) fn memory_bytes() -> (usize, usize) {
+    let (total, free) = PAGE_MGR.get().page_counts();
+    (total * PAGE_SIZE, free * PAGE_SIZE)
+}
 
 // Both consumers get physical RAM through adapters defined here. Lock order:
 // Talc -> PAGE_MGR -> buddy. Page allocation must not use the object heap.

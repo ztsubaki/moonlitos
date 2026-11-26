@@ -6,7 +6,7 @@
 //! page walking” and “TLB Refill Exception Entry Low-order Bits”:
 //! <https://loongson.github.io/LoongArch-Documentation/LoongArch-Vol1-EN.html>.
 
-use crate::mm::pagetable::{
+use crate::paging::{
     FlushRequest, MapFlags, PageTableEntry, PagingError, PagingFormat, PagingResult, PhysAddr,
     VirtAddr,
 };

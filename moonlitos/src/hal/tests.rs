@@ -200,7 +200,7 @@ fn discovery_tests() {
         let mut devices = discover(tables(&blob, efi.as_ref())).unwrap();
         for device in devices.iter_mut() {
             assert_eq!(device.address(), 0);
-            device.initialize().unwrap();
+            drivers::initialize(device).unwrap();
             assert_eq!(device.state(), DeviceState::Unbound);
         }
     }

@@ -17,10 +17,16 @@ pub struct File {
 
 impl File {
     pub fn new(node: NodeRef) -> Result<Self> {
-        if node.metadata().kind != NodeKind::File {
-            return Err(Error::IsDirectory);
+        match node.kind() {
+            NodeKind::File => (),
+            NodeKind::Directory => return Err(Error::IsDirectory),
+            _ => return Err(Error::InvalidPath),
         }
         Ok(Self { node, offset: 0 })
+    }
+
+    pub(crate) fn node(&self) -> &NodeRef {
+        &self.node
     }
 
     pub fn metadata(&self) -> Metadata {

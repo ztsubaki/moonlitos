@@ -3,6 +3,9 @@ name = "moonlitos"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+boot-checks = []
+
 [dependencies]
 fdt-raw = "0.3.0"
 hadris-cpio = { version = "2.5.0", default-features = false, features = ["read", "alloc", "sync"] }

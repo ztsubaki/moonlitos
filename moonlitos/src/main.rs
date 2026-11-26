@@ -6,14 +6,15 @@ extern crate alloc;
 mod arch;
 mod hal;
 mod mm;
+mod paging;
+mod process;
 mod utils;
 mod vfs;
 
 use arch::ARCH_NAME;
 use core::panic::PanicInfo;
 use hal::shutdown;
-use log::{error, info, trace, warn};
-use vfs::VFS;
+use log::{error, info, trace};
 
 unsafe extern "C" {
     fn stext();
@@ -30,7 +31,11 @@ unsafe extern "C" {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn os_main(a0: usize, a1: usize, a2: usize) -> ! {
-    utils::log::init_logger();
+    utils::log::init_logger(|bytes| {
+        for &byte in bytes {
+            hal::console_putchar(byte);
+        }
+    });
     info!("MoonlitOS is starting at {}", ARCH_NAME);
     trace!("Memory layout:");
     trace!(
@@ -72,19 +77,15 @@ pub extern "C" fn os_main(a0: usize, a1: usize, a2: usize) -> ! {
         ebss as *const () as usize,
         ebss as *const () as usize - sbss as *const () as usize
     );
-    let (memory, tables) = hal::boot::probe(a0, a1, a2);
+    let (memory, tables, timer) = hal::boot::probe(a0, a1, a2);
     mm::init(memory.regions());
     hal::init(tables);
-    hal::run_tests();
-
-    mm::tests::run();
-    vfs::tests::run();
-    if VFS.lock().filesystems().is_empty() {
-        warn!("No boot found, shutting down.");
-    } else {
-        info!("Initialization complete, shutting down.");
+    if cfg!(feature = "boot-checks") {
+        hal::run_tests();
+        mm::tests::run();
+        vfs::tests::run();
     }
-    shutdown();
+    process::boot(timer)
 }
 
 #[panic_handler]
